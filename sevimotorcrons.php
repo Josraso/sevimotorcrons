@@ -9,14 +9,17 @@ require_once dirname(__FILE__) . '/classes/SevimotorCronRunner.php';
 
 class Sevimotorcrons extends Module
 {
-    /** @var array|null lo enviado en el formulario cuando no se pudo guardar, para no perderlo */
+    /** @var array|null ajustes enviados cuando no se pudieron guardar, para no perderlos */
     private $posted = null;
+
+    /** @var array|null crons enviados cuando no se pudieron guardar, cada uno con su 'bad' */
+    private $posted_rows = null;
 
     public function __construct()
     {
         $this->name = 'sevimotorcrons';
         $this->tab = 'administration';
-        $this->version = '7.3.0';
+        $this->version = '7.4.0';
         $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -103,7 +106,17 @@ class Sevimotorcrons extends Module
         if ($lines === false) {
             return $this->l('No se pudo leer el fichero de log.');
         }
-        return implode("\n", array_slice($lines, -$max_lines));
+
+        // Lo más reciente arriba; dentro de cada ejecución, en su orden
+        $blocks = array('');
+        foreach (array_slice($lines, -$max_lines) as $line) {
+            if (strpos($line, '=== Ejecución iniciada: ') === 0) {
+                $blocks[] = '';
+            }
+            $blocks[count($blocks) - 1] .= $line . "\n";
+        }
+
+        return trim(implode('', array_reverse($blocks)));
     }
 
     /* ================================================================== */
@@ -114,6 +127,9 @@ class Sevimotorcrons extends Module
     {
         if (Tools::getValue('sevimotor_run_now')) {
             $this->ajaxRunNow();
+        }
+        if (Tools::getValue('sevimotor_toggle')) {
+            $this->ajaxToggle();
         }
 
         $updater = $this->getUpdater();
@@ -129,110 +145,149 @@ class Sevimotorcrons extends Module
         }
 
         if (Tools::isSubmit('submitSevimotorCrons')) {
-            $raw_urls = Tools::getValue('cron_url', array());
-            $raw_name = Tools::getValue('cron_name', array());
-            $raw_enabled = Tools::getValue('cron_enabled', array());
-            $raw_freq = Tools::getValue('cron_freq', array());
-            $raw_interval = Tools::getValue('cron_interval', array());
-            $raw_time = Tools::getValue('cron_time', array());
-            $raw_weekday = Tools::getValue('cron_weekday', array());
-            $raw_monthday = Tools::getValue('cron_monthday', array());
-            $raw_timeout = Tools::getValue('cron_timeout', array());
+            $output .= $this->saveCrons();
+        } elseif (Tools::isSubmit('submitSevimotorConfig')) {
+            $output .= $this->saveConfig();
+        }
 
-            $email = trim(Tools::getValue('SEVIMOTOR_CRON_EMAIL'));
-            $retries = (int) Tools::getValue('SEVIMOTOR_CRON_RETRIES');
-            $retry_wait = (int) Tools::getValue('SEVIMOTOR_CRON_RETRY_WAIT');
-            $log_retention_days = (int) Tools::getValue('SEVIMOTOR_LOG_RETENTION_DAYS');
-            $tick_minutes = (int) Tools::getValue('SEVIMOTOR_TICK_MINUTES');
-            $notify_missed = (int) Tools::getValue('SEVIMOTOR_NOTIFY_MISSED') ? 1 : 0;
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
+        $has_update = !empty($info['update_available']);
+        $in_config = Tools::isSubmit('submitSevimotorConfig') || Tools::isSubmit('josraupd_check')
+            || Tools::isSubmit('josraupd_install') || Tools::getValue('josraupd_done');
 
-            $errors = array();
-            if ($email !== '' && !Validate::isEmail($email)) {
-                $errors[] = $this->l('El email introducido no es válido.');
-            }
-            if ($retries < 0 || $retries > 10) {
-                $errors[] = $this->l('El número de reintentos debe estar entre 0 y 10.');
-            }
-            if ($retry_wait < 0 || $retry_wait > 60) {
-                $errors[] = $this->l('La espera entre reintentos debe estar entre 0 y 60 segundos.');
-            }
-            if ($log_retention_days < 0 || $log_retention_days > 365) {
-                $errors[] = $this->l('Los días de conservación del log deben estar entre 0 y 365 (0 = no borrar nunca por antigüedad).');
-            }
-            if (!in_array($tick_minutes, SevimotorCronRunner::getAllowedTicks(), true)) {
-                $errors[] = $this->l('La frecuencia del cron maestro no es válida.');
-            }
+        return $output
+            . ($has_update ? $panel : '')
+            . $this->renderPage($in_config ? 'config' : 'crons', $has_update ? '' : $panel);
+    }
 
-            // Todos los campos de una fila comparten la MISMA clave, nunca la
-            // posición: añadir o quitar filas no puede desparejar nada.
-            $clean_urls = array();
-            $posted_rows = array();
-            if (is_array($raw_urls)) {
-                foreach ($raw_urls as $key => $url) {
-                    $url = is_string($url) ? trim($url) : '';
-                    if ($url === '') {
-                        continue;
-                    }
-                    $row = SevimotorCronScheduler::normalize(array(
-                        'url' => $url,
-                        'name' => isset($raw_name[$key]) ? $raw_name[$key] : '',
-                        'enabled' => isset($raw_enabled[$key]) && $raw_enabled[$key] == '1',
-                        'freq' => isset($raw_freq[$key]) ? $raw_freq[$key] : SevimotorCronScheduler::FREQ_ALWAYS,
-                        'interval' => isset($raw_interval[$key]) ? (int) $raw_interval[$key] : 15,
-                        'time' => isset($raw_time[$key]) ? $raw_time[$key] : '03:00',
-                        'weekday' => isset($raw_weekday[$key]) ? (int) $raw_weekday[$key] : 1,
-                        'monthday' => isset($raw_monthday[$key]) ? (int) $raw_monthday[$key] : 1,
-                        'timeout' => isset($raw_timeout[$key]) ? (int) $raw_timeout[$key] : 90,
-                    ));
-                    $posted_rows[] = $row;
-                    // Validate::isUrl rechaza direcciones buenas (con [ ] o !) y admite otras sin http
-                    if (!preg_match('#^https?://[^\s<>"\'/?\#]+([/?\#][^\s<>"]*)?$#i', $url)) {
-                        $errors[] = sprintf($this->l('La URL "%s" no es válida: tiene que empezar por http:// o https:// y no llevar espacios.'), Tools::safeOutput($url));
-                        continue;
-                    }
-                    $clean_urls[] = $row;
+    /** Guarda la lista de crons. Devuelve el mensaje. */
+    private function saveCrons()
+    {
+        $raw_urls = Tools::getValue('cron_url', array());
+        $raw_name = Tools::getValue('cron_name', array());
+        $raw_enabled = Tools::getValue('cron_enabled', array());
+        $raw_freq = Tools::getValue('cron_freq', array());
+        $raw_interval = Tools::getValue('cron_interval', array());
+        $raw_time = Tools::getValue('cron_time', array());
+        $raw_weekday = Tools::getValue('cron_weekday', array());
+        $raw_monthday = Tools::getValue('cron_monthday', array());
+        $raw_timeout = Tools::getValue('cron_timeout', array());
+
+        $errors = array();
+        // Último campo del formulario: si falta, PHP ha descartado parte de lo enviado
+        if (!Tools::getIsset('cron_rows_end')) {
+            return $this->displayError(sprintf(
+                $this->l('No se ha guardado nada: el servidor solo admite %d campos por formulario y ha descartado el resto. Sube max_input_vars en la configuración de PHP.'),
+                (int) ini_get('max_input_vars')
+            ));
+        }
+
+        // Todos los campos de una fila comparten la MISMA clave, nunca la
+        // posición: añadir o quitar filas no puede desparejar nada.
+        $clean_urls = array();
+        $posted_rows = array();
+        if (is_array($raw_urls)) {
+            // En pantalla van primero los que fallan; se guardan en su orden de siempre
+            ksort($raw_urls, SORT_NUMERIC);
+            foreach ($raw_urls as $key => $url) {
+                $url = is_string($url) ? trim($url) : '';
+                $name = isset($raw_name[$key]) && is_string($raw_name[$key]) ? trim($raw_name[$key]) : '';
+                if ($url === '' && $name === '') {
+                    continue;
                 }
-            }
-
-            if (empty($errors)) {
-                // Se calcula antes de guardar: compara la lista nueva con la que había
-                $status_map = $this->buildStatusMap($clean_urls);
-                Configuration::updateGlobalValue('SEVIMOTOR_CRON_URLS', SevimotorCronRunner::encode($clean_urls));
-                Configuration::updateGlobalValue('SEVIMOTOR_CRON_EMAIL', $email);
-                Configuration::updateGlobalValue('SEVIMOTOR_CRON_RETRIES', $retries);
-                Configuration::updateGlobalValue('SEVIMOTOR_CRON_RETRY_WAIT', $retry_wait);
-                Configuration::updateGlobalValue('SEVIMOTOR_LOG_RETENTION_DAYS', $log_retention_days);
-                Configuration::updateGlobalValue('SEVIMOTOR_TICK_MINUTES', $tick_minutes);
-                Configuration::updateGlobalValue('SEVIMOTOR_NOTIFY_MISSED', $notify_missed);
-
-                Configuration::updateGlobalValue('SEVIMOTOR_CRON_STATUS', SevimotorCronRunner::encode($status_map));
-
-                $output .= $this->displayConfirmation($this->l('Configuración guardada correctamente.'));
-            } else {
-                $output .= $this->displayError($this->l('No se ha guardado nada. Corrige esto y vuelve a pulsar Guardar:') . ' ' . implode(' ', $errors));
-                // El formulario se vuelve a pintar con lo que se había escrito
-                $this->posted = array(
-                    'rows' => $posted_rows,
-                    'SEVIMOTOR_CRON_EMAIL' => $email,
-                    'SEVIMOTOR_CRON_RETRIES' => $retries,
-                    'SEVIMOTOR_CRON_RETRY_WAIT' => $retry_wait,
-                    'SEVIMOTOR_LOG_RETENTION_DAYS' => $log_retention_days,
-                    'SEVIMOTOR_TICK_MINUTES' => $tick_minutes,
-                    'SEVIMOTOR_NOTIFY_MISSED' => $notify_missed,
-                );
+                $row = SevimotorCronScheduler::normalize(array(
+                    'url' => $url,
+                    'name' => $name,
+                    'enabled' => isset($raw_enabled[$key]) && $raw_enabled[$key] == '1',
+                    'freq' => isset($raw_freq[$key]) ? $raw_freq[$key] : SevimotorCronScheduler::FREQ_ALWAYS,
+                    'interval' => isset($raw_interval[$key]) ? (int) $raw_interval[$key] : 15,
+                    'time' => isset($raw_time[$key]) ? $raw_time[$key] : '03:00',
+                    'weekday' => isset($raw_weekday[$key]) ? (int) $raw_weekday[$key] : 1,
+                    'monthday' => isset($raw_monthday[$key]) ? (int) $raw_monthday[$key] : 1,
+                    'timeout' => isset($raw_timeout[$key]) ? (int) $raw_timeout[$key] : 90,
+                ));
+                // Validate::isUrl rechaza direcciones buenas (con [ ] o !) y admite otras sin http
+                if (!preg_match('#^https?://[^\s<>"\'/?\#]+([/?\#][^\s<>"]*)?$#i', $url)) {
+                    $posted_rows[] = $row + array('bad' => true);
+                    $errors[] = $url === '' ? sprintf($this->l('Al cron "%s" le falta la URL.'), Tools::safeOutput($name)) : sprintf($this->l('La URL "%s" no es válida: tiene que empezar por http:// o https:// y no llevar espacios.'), Tools::safeOutput($url));
+                    continue;
+                }
+                $posted_rows[] = $row;
+                $clean_urls[] = $row;
             }
         }
 
-        $forms = $this->renderForm()
-            . $this->renderSetupPanel()
-            . $this->renderLogPanel()
-            . $this->renderScript();
-        $info = $updater->getInfo();
-        $panel = $updater->renderPanel();
+        if (!empty($errors)) {
+            // La lista se vuelve a pintar con lo que se había escrito
+            $this->posted_rows = $posted_rows;
 
-        return !empty($info['update_available'])
-            ? $output . $panel . $forms
-            : $output . $forms . $panel;
+            return $this->saveError($errors);
+        }
+
+        $this->storeCrons($clean_urls);
+
+        return $this->displayConfirmation($this->l('Crons guardados correctamente.'));
+    }
+
+    private function storeCrons(array $rows)
+    {
+        // Se calcula antes de guardar: compara la lista nueva con la que había
+        $status_map = $this->buildStatusMap($rows);
+        Configuration::updateGlobalValue('SEVIMOTOR_CRON_URLS', SevimotorCronRunner::encode($rows));
+        Configuration::updateGlobalValue('SEVIMOTOR_CRON_STATUS', SevimotorCronRunner::encode($status_map));
+    }
+
+    /** Guarda los ajustes generales. Devuelve el mensaje. */
+    private function saveConfig()
+    {
+        $email = trim(Tools::getValue('SEVIMOTOR_CRON_EMAIL'));
+        $retries = (int) Tools::getValue('SEVIMOTOR_CRON_RETRIES');
+        $retry_wait = (int) Tools::getValue('SEVIMOTOR_CRON_RETRY_WAIT');
+        $log_retention_days = (int) Tools::getValue('SEVIMOTOR_LOG_RETENTION_DAYS');
+        $tick_minutes = (int) Tools::getValue('SEVIMOTOR_TICK_MINUTES');
+        $notify_missed = (int) Tools::getValue('SEVIMOTOR_NOTIFY_MISSED') ? 1 : 0;
+
+        $errors = array();
+        if ($email !== '' && !Validate::isEmail($email)) {
+            $errors[] = $this->l('El email introducido no es válido.');
+        }
+        if ($retries < 0 || $retries > 10) {
+            $errors[] = $this->l('El número de reintentos debe estar entre 0 y 10.');
+        }
+        if ($retry_wait < 0 || $retry_wait > 60) {
+            $errors[] = $this->l('La espera entre reintentos debe estar entre 0 y 60 segundos.');
+        }
+        if ($log_retention_days < 0 || $log_retention_days > 365) {
+            $errors[] = $this->l('Los días de conservación del log deben estar entre 0 y 365 (0 = no borrar nunca por antigüedad).');
+        }
+        if (!in_array($tick_minutes, SevimotorCronRunner::getAllowedTicks(), true)) {
+            $errors[] = $this->l('La frecuencia del cron maestro no es válida.');
+        }
+
+        $values = array(
+            'SEVIMOTOR_CRON_EMAIL' => $email,
+            'SEVIMOTOR_CRON_RETRIES' => $retries,
+            'SEVIMOTOR_CRON_RETRY_WAIT' => $retry_wait,
+            'SEVIMOTOR_LOG_RETENTION_DAYS' => $log_retention_days,
+            'SEVIMOTOR_TICK_MINUTES' => $tick_minutes,
+            'SEVIMOTOR_NOTIFY_MISSED' => $notify_missed,
+        );
+        if (!empty($errors)) {
+            $this->posted = $values;
+
+            return $this->saveError($errors);
+        }
+        foreach ($values as $key => $value) {
+            Configuration::updateGlobalValue($key, $value);
+        }
+
+        return $this->displayConfirmation($this->l('Configuración guardada correctamente.'));
+    }
+
+    private function saveError(array $errors)
+    {
+        return $this->displayError($this->l('No se ha guardado nada. Corrige esto y vuelve a pulsar Guardar:') . ' ' . implode(' ', $errors));
     }
 
     /**
@@ -284,11 +339,48 @@ class Sevimotorcrons extends Module
             $result = $runner->runOne((string) Tools::getValue('sevimotor_key'));
         }
 
+        $this->ajaxAnswer($result[0], $result[1]);
+    }
+
+    /** Interruptor de la lista: activa o desactiva un cron guardado, al momento */
+    private function ajaxToggle()
+    {
+        SevimotorCronRunner::unifyShops();
+        $key = (string) Tools::getValue('sevimotor_key');
+        $rows = SevimotorCronRunner::withKeys(SevimotorCronRunner::getUrlsList());
+        $found = false;
+        foreach ($rows as $i => $row) {
+            if ($row['key'] === $key) {
+                $rows[$i]['enabled'] = (bool) (int) Tools::getValue('sevimotor_on');
+                $found = true;
+            }
+            unset($rows[$i]['key']);
+        }
+        if (!$found) {
+            $this->ajaxAnswer(false, $this->l('Este cron ya no está guardado. Recarga la página.'));
+        }
+
+        $this->storeCrons($rows);
+        $this->ajaxAnswer(true, '');
+    }
+
+    /** Responde en JSON, con las celdas del cron ya actualizadas, y termina */
+    private function ajaxAnswer($ok, $text)
+    {
+        $answer = array('ok' => $ok, 'text' => $text);
+        $key = (string) Tools::getValue('sevimotor_key');
+        $status_map = SevimotorCronRunner::getStatusMap();
+        foreach (SevimotorCronRunner::withKeys(SevimotorCronRunner::getUrlsList()) as $row) {
+            if ($row['key'] === $key) {
+                $answer['cells'] = $this->cronCells($row, isset($status_map[$key]) ? $status_map[$key] : array());
+            }
+        }
+
         while (ob_get_level() > 0) {
             ob_end_clean();
         }
         header('Content-Type: application/json; charset=UTF-8');
-        die(json_encode(array('ok' => $result[0], 'text' => $result[1]), JSON_PARTIAL_OUTPUT_ON_ERROR));
+        die(json_encode($answer, JSON_PARTIAL_OUTPUT_ON_ERROR));
     }
 
     /** Valor de un campo: lo recién enviado si no se pudo guardar; si no, lo guardado */
@@ -301,26 +393,151 @@ class Sevimotorcrons extends Module
     /*  Piezas de la interfaz                                              */
     /* ================================================================== */
 
-    private function statusLabel($info, $enabled = true)
+    /**
+     * Página completa: estado del cron maestro y las tres pestañas.
+     */
+    private function renderPage($active, $updates_panel)
     {
-        if (!$enabled) {
-            return '<span class="label label-default">' . $this->l('Desactivada') . '</span>';
+        $tabs = array(
+            'crons' => array('icon-time', $this->l('Crons'), $this->renderCronsPanel()),
+            'log' => array('icon-list', $this->l('Log'), $this->renderLogPanel()),
+            'config' => array('icon-cogs', $this->l('Configuración'), $this->renderForm() . $this->renderSetupPanel() . $updates_panel),
+        );
+        $config = array(
+            'url' => $this->getModuleUrl(),
+            'tab' => $active,
+            'text' => array(
+                'copied' => 'Copiado',
+                'copy' => '(copia)',
+                'minutes' => 'minutos',
+                'hours' => 'horas',
+                'cron' => 'cron',
+                'crons' => 'crons',
+                'off1' => 'desactivado',
+                'off' => 'desactivados',
+                'withError' => 'con error',
+                'remove' => '¿Quitar este cron? Se guarda al momento.',
+                'removeNew' => '¿Descartar este cron sin guardar?',
+                'unsaved' => 'Tiene cambios sin guardar: guárdalos antes de ejecutarlo.',
+                'running' => 'Ejecutando…',
+                'lost' => 'El servidor ha dejado de esperar, pero la URL puede seguir en marcha. Recarga la página dentro de un rato para ver el resultado.',
+                'toggleLost' => 'No se ha podido guardar: el servidor no ha respondido bien. Recarga la página.',
+            ),
+        );
+        $assets = __PS_BASE_URI__ . 'modules/' . $this->name . '/views/';
+
+        $html = '<link rel="stylesheet" href="' . $assets . 'css/admin.css?v=' . $this->version . '" />';
+        $html .= '<div id="sevimotor_root" data-config="' . htmlspecialchars(json_encode($config), ENT_QUOTES, 'UTF-8') . '">';
+        $html .= $this->renderHeartbeatStatus();
+        $html .= '<ul class="nav nav-tabs sm-tabs">';
+        foreach ($tabs as $id => $tab) {
+            $html .= '<li' . ($id === $active ? ' class="active"' : '') . '><a href="#sm-main-' . $id . '" data-sm-main="1"><i class="' . $tab[0] . '"></i> ' . $tab[1] . '</a></li>';
         }
+        $html .= '</ul><div class="tab-content">';
+        foreach ($tabs as $id => $tab) {
+            $html .= '<div class="tab-pane' . ($id === $active ? ' active' : '') . '" id="sm-main-' . $id . '">' . $tab[2] . '</div>';
+        }
+        $html .= '</div></div>';
+        $html .= '<script src="' . $assets . 'js/admin.js?v=' . $this->version . '"></script>';
+
+        return $html;
+    }
+
+    /** Fecha corta: solo la hora si es de hoy */
+    private function shortDate($ts)
+    {
+        if (date('Y-m-d', $ts) === date('Y-m-d')) {
+            return date('H:i', $ts);
+        }
+
+        return date(date('Y', $ts) === date('Y') ? 'd/m H:i' : 'd/m/Y H:i', $ts);
+    }
+
+    /** Programación de un cron en pocas palabras */
+    private function scheduleText($row)
+    {
+        $n = (int) $row['interval'];
+        switch ($row['freq']) {
+            case SevimotorCronScheduler::FREQ_MINUTES:
+                return $n === 1 ? $this->l('Cada minuto') : sprintf($this->l('Cada %d min'), $n);
+            case SevimotorCronScheduler::FREQ_HOURS:
+                return $n === 1 ? $this->l('Cada hora') : sprintf($this->l('Cada %d horas'), $n);
+            case SevimotorCronScheduler::FREQ_DAILY:
+                return sprintf($this->l('Cada día, %s'), $row['time']);
+            case SevimotorCronScheduler::FREQ_WEEKLY:
+                $days = $this->getWeekdayNames();
+
+                return sprintf($this->l('Cada %s, %s'), $days[$row['weekday']], $row['time']);
+            case SevimotorCronScheduler::FREQ_MONTHLY:
+                return sprintf($this->l('Día %d de mes, %s'), $row['monthday'], $row['time']);
+            default:
+                return $this->l('En cada latido');
+        }
+    }
+
+    /**
+     * Lo que enseña la línea de un cron: estado (ok, error, new, off) y el HTML
+     * de cada celda. Lo usan la página y las respuestas de los botones.
+     */
+    private function cronCells($row, $info)
+    {
+        $row = SevimotorCronScheduler::normalize($row);
+        $status = isset($info['status']) ? $info['status'] : '';
         // 'skipped' lo guardaban las versiones anteriores a la 7.1.0
-        if (empty($info) || empty($info['status']) || $info['status'] === 'skipped') {
-            return '<span class="label label-default">' . $this->l('Sin ejecutar todavía') . '</span>';
+        if ($status !== 'ok' && $status !== 'error') {
+            $status = 'new';
         }
 
-        if ($info['status'] === 'ok') {
-            $badge = '<span class="label label-success">OK</span>';
+        $when = '';
+        $problem = '';
+        if ($status !== 'new' && !empty($info['last_run'])) {
+            $date = DateTime::createFromFormat('d/m/Y H:i:s', $info['last_run']);
+            $detail = $info['last_run'] . (!empty($info['message']) ? ' — ' . $info['message'] : '');
+            $when = ' <span class="text-muted" title="' . htmlspecialchars($detail, ENT_QUOTES, 'UTF-8') . '">'
+                . ($date ? $this->shortDate($date->getTimestamp()) : htmlspecialchars($info['last_run'], ENT_QUOTES, 'UTF-8')) . '</span>';
+        }
+        if ($status === 'ok') {
+            $last = '<span class="label label-success">OK</span>';
+        } elseif ($status === 'error') {
+            $last = '<span class="label label-danger">ERROR' . (!empty($info['http_code']) ? ' ' . (int) $info['http_code'] : '') . '</span>';
+            $problem = htmlspecialchars(
+                (!empty($info['message']) ? $info['message'] : '') . (!empty($info['fail_since']) ? ' · ' . sprintf('falla desde el %s', $info['fail_since']) : ''),
+                ENT_QUOTES,
+                'UTF-8'
+            );
         } else {
-            $badge = '<span class="label label-danger">ERROR' . (!empty($info['http_code']) ? ' ' . (int) $info['http_code'] : '') . '</span>';
+            $last = '<span class="text-muted">' . $this->l('Sin ejecutar') . '</span>';
         }
 
-        $when = !empty($info['last_run']) ? Tools::safeOutput($info['last_run']) : '';
-        $detail = !empty($info['message']) ? ' — ' . Tools::safeOutput($info['message']) : '';
+        $next = '—';
+        if (!empty($row['enabled'])) {
+            // Alineada al latido real en que se lanzará
+            $next_ts = SevimotorCronScheduler::nextRun($row, isset($info['last_run_ts']) ? (int) $info['last_run_ts'] : 0, time());
+            $next = $this->shortDate(SevimotorCronScheduler::alignToTick(max((int) $next_ts, time()), SevimotorCronRunner::getTickMinutes()));
+        }
 
-        return $badge . ($when ? ' <span class="text-muted">' . $when . $detail . '</span>' : '');
+        return array(
+            'state' => empty($row['enabled']) ? 'off' : $status,
+            'when' => htmlspecialchars($this->scheduleText($row), ENT_QUOTES, 'UTF-8'),
+            'last' => $last . $when,
+            'next' => $next,
+            'problem' => $problem,
+        );
+    }
+
+    /** Nombre del cron o, si no tiene, la parte de la URL que lo distingue */
+    private function cronTitle($row)
+    {
+        if ($row['name'] !== '') {
+            return '<strong>' . htmlspecialchars($row['name'], ENT_QUOTES, 'UTF-8') . '</strong>';
+        }
+        $short = $row['url'];
+        $host = preg_replace('/^www\./i', '', Tools::getShopDomainSsl(false));
+        if (preg_match('#^https?://(?:www\.)?' . preg_quote($host, '#') . '(/.+)$#i', $short, $m)) {
+            $short = $m[1];
+        }
+
+        return htmlspecialchars($short, ENT_QUOTES, 'UTF-8');
     }
 
     /**
@@ -372,6 +589,14 @@ class Sevimotorcrons extends Module
         return sprintf($this->l('hace %d días'), (int) floor($hours / 24));
     }
 
+    /** ¿Han llegado latidos hace poco? */
+    private function isBeating()
+    {
+        $last = (int) SevimotorCronRunner::conf('SEVIMOTOR_LAST_TICK');
+
+        return $last > 0 && time() - $last <= (SevimotorCronRunner::getTickMinutes() * 60 * 3) + 60;
+    }
+
     /**
      * Estado del cron maestro: si está latiendo, cuándo fue el último latido y
      * si llegó por script PHP o por URL.
@@ -383,8 +608,8 @@ class Sevimotorcrons extends Module
         $tick = SevimotorCronRunner::getTickMinutes();
 
         if ($last <= 0) {
-            return '<div class="alert alert-warning" style="margin-bottom:0;">'
-                . $this->l('Todavía no ha llegado ningún latido del cron maestro. Prográmalo en el servidor siguiendo las instrucciones del panel "Programar el cron en el servidor", más abajo.')
+            return '<div class="alert alert-warning">'
+                . $this->l('Todavía no ha llegado ningún latido del cron maestro. Prográmalo en el servidor siguiendo las instrucciones de la pestaña Configuración.')
                 . '</div>';
         }
 
@@ -392,8 +617,8 @@ class Sevimotorcrons extends Module
         $when = date('d/m/Y H:i:s', $last);
         $via = $source === 'cli' ? $this->l('script PHP') : $this->l('URL');
 
-        if ($ago > ($tick * 60 * 3) + 60) {
-            return '<div class="alert alert-danger" style="margin-bottom:0;">'
+        if (!$this->isBeating()) {
+            return '<div class="alert alert-danger">'
                 . sprintf(
                     $this->l('El cron maestro no se ejecuta desde el %s (%s). Debería latir cada %d minutos: revisa la tarea programada en el servidor.'),
                     $when,
@@ -403,8 +628,8 @@ class Sevimotorcrons extends Module
                 . '</div>';
         }
 
-        return '<p class="form-control-static"><span class="label label-success">' . $this->l('Funcionando') . '</span> '
-            . sprintf($this->l('Último latido: %s (%s), lanzado por %s.'), $when, $this->humanAgo($ago), '<strong>' . $via . '</strong>')
+        return '<p style="margin:0 0 15px;"><strong>' . $this->l('Cron maestro:') . '</strong> <span class="label label-success">' . $this->l('Funcionando') . '</span> '
+            . sprintf($this->l('último latido: %s (%s), lanzado por %s.'), $when, $this->humanAgo($ago), '<strong>' . $via . '</strong>')
             . '</p>';
     }
 
@@ -421,46 +646,137 @@ class Sevimotorcrons extends Module
         );
     }
 
-    private function renderUrlsTable()
+    private function renderCronsPanel()
     {
-        $urls = SevimotorCronRunner::withKeys($this->posted !== null ? $this->posted['rows'] : SevimotorCronRunner::getUrlsList());
+        $retry = $this->posted_rows !== null;
+        $rows = SevimotorCronRunner::withKeys($retry ? $this->posted_rows : SevimotorCronRunner::getUrlsList());
         $status_map = SevimotorCronRunner::getStatusMap();
 
-        $html = '<div class="table-responsive" style="overflow-x:auto;">';
-        $html .= '<table class="table" id="sevimotor_urls_table" style="table-layout:fixed;width:100%;margin-bottom:10px;">';
-        $html .= '<thead><tr>';
-        $html .= '<th style="width:110px;">' . $this->l('Activa') . '</th>';
-        $html .= '<th>' . $this->l('Nombre, URL y programación') . '</th>';
-        $html .= '<th class="text-right" style="width:150px;">' . $this->l('Acciones') . '</th>';
-        $html .= '</tr></thead><tbody id="sevimotor_urls_list">';
-
-        if (empty($urls)) {
-            $html .= '<tr id="sevimotor_empty_row"><td colspan="3" class="text-center text-muted" style="padding:20px;">'
-                . $this->l('Todavía no has añadido ninguna URL. Usa el botón de abajo para añadir la primera.')
-                . '</td></tr>';
-        } else {
-            $key = 0;
-            foreach ($urls as $row) {
-                $info = isset($status_map[$row['key']]) ? $status_map[$row['key']] : null;
-                $html .= $this->renderUrlRow($key, $row, $info);
-                $key++;
+        // Los que fallan, arriba. Cada uno conserva su número, que es su orden al guardar
+        $failing = '';
+        $rest = '';
+        foreach ($rows as $i => $row) {
+            $cells = $this->cronCells($row, isset($status_map[$row['key']]) ? $status_map[$row['key']] : array());
+            $html = $this->renderCron($i, $row, $cells, $retry);
+            if ($cells['state'] === 'error') {
+                $failing .= $html;
+            } else {
+                $rest .= $html;
             }
         }
 
-        $html .= '</tbody></table></div>';
-        $html .= '<button type="button" id="sevimotor_add_row" class="btn btn-default"><i class="icon-plus"></i> ' . $this->l('Añadir URL') . '</button>';
+        $html = '<form method="post" id="sevimotor_crons_form" class="form-horizontal" action="' . htmlspecialchars($this->getModuleUrl(), ENT_QUOTES, 'UTF-8') . '" novalidate="novalidate">';
+        $html .= '<input type="hidden" name="submitSevimotorCrons" value="1" />';
+        $html .= '<div class="panel"><div class="panel-heading"><i class="icon-time"></i> ' . $this->l('Crons') . '</div>';
+        $html .= '<div class="sm-toolbar">'
+            . '<button type="button" id="sevimotor_add_row" class="btn btn-primary"><i class="icon-plus"></i> ' . $this->l('Añadir cron') . '</button> '
+            . '<input type="text" id="sevimotor_search" class="form-control" placeholder="' . $this->l('Buscar por nombre o URL') . '" style="width:240px;" /> '
+            . '<select id="sevimotor_filter" class="form-control">'
+            . '<option value="">' . $this->l('Todos') . '</option>'
+            . '<option value="error">' . $this->l('Con error') . '</option>'
+            . '<option value="off">' . $this->l('Desactivados') . '</option>'
+            . '</select> <span class="sm-count" id="sevimotor_count"></span></div>';
 
-        $empty_row = SevimotorCronScheduler::normalize(array('url' => '', 'enabled' => true));
-        $html .= '<template id="sevimotor_row_template">' . trim($this->renderUrlRow('__ROWKEY__', $empty_row, null)) . '</template>';
+        $html .= '<div class="table-responsive"><table class="table" id="sevimotor_urls_table"><thead><tr>'
+            . '<th style="width:105px;">' . $this->l('Activo') . '</th>'
+            . '<th>' . $this->l('Nombre') . '</th>'
+            . '<th style="width:160px;">' . $this->l('Cuándo') . '</th>'
+            . '<th style="width:150px;">' . $this->l('Última') . '</th>'
+            . '<th style="width:105px;">' . $this->l('Próxima') . '</th>'
+            . '<th class="text-right" style="width:165px;">' . $this->l('Acciones') . '</th>'
+            . '</tr></thead>' . $failing . $rest
+            . '<tbody id="sevimotor_no_match" style="display:none;"><tr><td colspan="6" class="text-center text-muted" style="padding:20px;">' . $this->l('Ningún cron coincide con la búsqueda.') . '</td></tr></tbody>'
+            . '<tbody id="sevimotor_empty_row" style="display:none;"><tr><td colspan="6" class="text-center text-muted" style="padding:20px;">' . $this->l('Todavía no hay ningún cron. Pulsa «Añadir cron» para crear el primero.') . '</td></tr></tbody>'
+            . '</table></div></div>';
+        $html .= '<input type="hidden" name="cron_rows_end" value="1" /></form>';
+
+        $empty = SevimotorCronScheduler::normalize(array('url' => '', 'enabled' => true));
+        $cells = array('state' => 'new', 'when' => '', 'last' => '<span class="label label-warning">' . $this->l('Sin guardar') . '</span>', 'next' => '', 'problem' => '');
+        $html .= '<template id="sevimotor_row_template"><table>' . $this->renderCron('__ROWKEY__', $empty, $cells, true) . '</table></template>';
+
+        return $html;
+    }
+
+    /**
+     * Un cron: la línea que se ve siempre y, debajo, sus campos plegados.
+     *
+     * @param bool $unsaved lo que se pinta no está guardado (nuevo o con errores)
+     */
+    private function renderCron($key, $row, $cells, $unsaved)
+    {
+        $id = isset($row['key']) ? $row['key'] : '';
+        $open = !empty($row['bad']) || $row['url'] === '';
+        $esc = function ($text) {
+            return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+        };
+        $button = function ($class, $icon, $title) {
+            return '<button type="button" class="btn btn-default ' . $class . '" title="' . $title . '"><i class="' . $icon . '"></i></button> ';
+        };
+
+        return '
+        <tbody class="sm-cron" data-state="' . $cells['state'] . '"' . ($unsaved ? ' data-retry="1"' : ' data-key="' . $esc($id) . '"') . '>
+            <tr class="sm-row">
+                <td>' . $this->renderToggle($key, !empty($row['enabled'])) . '</td>
+                <td>
+                    <span class="sm-name sm-open sm-dim" title="' . $esc($row['url']) . '">' . ($row['url'] !== '' ? $this->cronTitle($row) : $this->l('Cron nuevo')) . '</span>
+                    <span class="sm-msg text-danger sm-c-problem">' . $cells['problem'] . '</span>
+                    <span class="sm-msg sm-run-result"></span>
+                </td>
+                <td class="sm-dim sm-c-when">' . $cells['when'] . '</td>
+                <td class="sm-dim sm-c-last">' . $cells['last'] . '</td>
+                <td class="sm-dim sm-c-next">' . $cells['next'] . '</td>
+                <td class="text-right sm-actions">'
+                    . ($unsaved ? '' : $button('sm-run-now', 'icon-play', $this->l('Ejecutar ahora, sin cambiar su programación')))
+                    . $button('sm-open', 'icon-pencil', $this->l('Editar'))
+                    . $button('sm-duplicate', 'icon-copy', $this->l('Duplicar'))
+                    . $button('sm-remove', 'icon-trash', $this->l('Quitar')) . '
+                </td>
+            </tr>
+            <tr class="sm-edit"' . ($open ? '' : ' style="display:none;"') . '>
+                <td colspan="6">
+                    <div class="form-group">
+                        <label class="control-label col-lg-2">' . $this->l('Nombre') . '</label>
+                        <div class="col-lg-9"><input type="text" data-f="name" name="cron_name[' . $key . ']" class="form-control" maxlength="80" value="' . $esc($row['name']) . '" placeholder="' . $this->l('Opcional') . '" /></div>
+                    </div>
+                    <div class="form-group">
+                        <label class="control-label col-lg-2">' . $this->l('URL') . '</label>
+                        <div class="col-lg-9"><div class="input-group">
+                            <input type="text" data-f="url" name="cron_url[' . $key . ']" class="form-control" value="' . $esc($row['url']) . '" placeholder="https://..." />
+                            <span class="input-group-btn"><button type="button" class="btn btn-default sm-visit" title="' . $this->l('Abrir esta URL en una pestaña nueva') . '"><i class="icon-external-link"></i></button></span>
+                        </div></div>
+                    </div>
+                    <div class="form-group">
+                        <label class="control-label col-lg-2">' . $this->l('Cuándo') . '</label>
+                        <div class="col-lg-9">' . $this->renderScheduleControls($key, $row) . '</div>
+                    </div>
+                    <div class="form-group">
+                        <label class="control-label col-lg-2">' . $this->l('Espera máxima') . '</label>
+                        <div class="col-lg-9">' . $this->renderTimeoutSelect($key, $row) . '
+                            <p class="help-block">' . $this->l('Si la URL tarda más, se da por no terminada y se avisa. Mientras se espera, las demás hacen cola.') . '</p>
+                        </div>
+                    </div>
+                    <div class="col-lg-offset-2">
+                        <button type="submit" class="btn btn-primary">' . $this->l('Guardar') . '</button>
+                        <button type="button" class="btn btn-default sm-cancel">' . $this->l('Cancelar') . '</button>
+                    </div>
+                </td>
+            </tr>
+        </tbody>';
+    }
+
+    private function renderOptions(array $options, $selected)
+    {
+        $html = '';
+        foreach ($options as $value => $label) {
+            $html .= '<option value="' . $value . '"' . ((string) $value === (string) $selected ? ' selected="selected"' : '') . '>' . $label . '</option>';
+        }
 
         return $html;
     }
 
     private function renderScheduleControls($key, $row)
     {
-        $weekdays = $this->getWeekdayNames();
-
-        $freq_options = array(
+        $freqs = array(
             SevimotorCronScheduler::FREQ_ALWAYS => $this->l('En cada latido del cron maestro'),
             SevimotorCronScheduler::FREQ_MINUTES => $this->l('Cada X minutos'),
             SevimotorCronScheduler::FREQ_HOURS => $this->l('Cada X horas'),
@@ -469,91 +785,21 @@ class Sevimotorcrons extends Module
             SevimotorCronScheduler::FREQ_MONTHLY => $this->l('Una vez al mes'),
         );
 
-        $inline = 'display:inline-block;width:auto;vertical-align:middle;';
-
-        $html = '<div class="sm-schedule" style="margin-top:8px;">';
-        $html .= '<select name="cron_freq[' . $key . ']" class="form-control sm-freq" style="' . $inline . '">';
-        foreach ($freq_options as $value => $label) {
-            $html .= '<option value="' . $value . '"' . ($row['freq'] === $value ? ' selected="selected"' : '') . '>' . $label . '</option>';
-        }
-        $html .= '</select> ';
-
-        $html .= '<span class="sm-f sm-f-interval" style="display:none;"> '
-            . '<input type="number" min="1" max="1440" name="cron_interval[' . $key . ']" class="form-control" value="' . (int) $row['interval'] . '" style="display:inline-block;width:80px;vertical-align:middle;" />'
-            . ' <span class="sm-f-unit"></span></span>';
-
-        $html .= '<span class="sm-f sm-f-weekday" style="display:none;"> <select name="cron_weekday[' . $key . ']" class="form-control" style="' . $inline . '">';
-        foreach ($weekdays as $num => $name) {
-            $html .= '<option value="' . $num . '"' . ((int) $row['weekday'] === $num ? ' selected="selected"' : '') . '>' . $name . '</option>';
-        }
-        $html .= '</select></span>';
-
-        $html .= '<span class="sm-f sm-f-monthday" style="display:none;"> ' . $this->l('el día') . ' <select name="cron_monthday[' . $key . ']" class="form-control" style="' . $inline . '">';
-        for ($d = 1; $d <= 31; $d++) {
-            $html .= '<option value="' . $d . '"' . ((int) $row['monthday'] === $d ? ' selected="selected"' : '') . '>' . $d . '</option>';
-        }
-        $html .= '</select></span>';
-
-        $html .= '<span class="sm-f sm-f-time" style="display:none;"> ' . $this->l('a las') . ' '
-            . '<input type="time" name="cron_time[' . $key . ']" class="form-control" value="' . Tools::safeOutput($row['time']) . '" style="display:inline-block;width:110px;vertical-align:middle;" /></span>';
-
-        $html .= ' <span style="display:inline-block;" title="' . $this->l('Si la URL tarda más, se da por no terminada y se avisa. Mientras se espera, las demás URLs hacen cola.') . '"> ' . $this->l('esperar como máximo')
-            . ' <select name="cron_timeout[' . $key . ']" class="form-control" style="' . $inline . '">';
-        foreach (SevimotorCronScheduler::getTimeouts() as $seconds) {
-            $html .= '<option value="' . $seconds . '"' . ((int) $row['timeout'] === $seconds ? ' selected="selected"' : '') . '>'
-                . ($seconds < 120 ? sprintf($this->l('%d segundos'), $seconds) : sprintf($this->l('%d minutos'), $seconds / 60)) . '</option>';
-        }
-        $html .= '</select></span>';
-
-        $html .= '</div>';
-
-        return $html;
+        return '<select data-f="freq" name="cron_freq[' . $key . ']" class="form-control sm-inline">' . $this->renderOptions($freqs, $row['freq']) . '</select>
+            <span data-show="interval"><input type="number" data-f="interval" min="1" max="1440" name="cron_interval[' . $key . ']" class="form-control sm-inline" value="' . (int) $row['interval'] . '" style="width:80px;" /> <span class="sm-f-unit"></span></span>
+            <span data-show="weekday"><select data-f="weekday" name="cron_weekday[' . $key . ']" class="form-control sm-inline">' . $this->renderOptions($this->getWeekdayNames(), $row['weekday']) . '</select></span>
+            <span data-show="monthday">' . $this->l('el día') . ' <select data-f="monthday" name="cron_monthday[' . $key . ']" class="form-control sm-inline">' . $this->renderOptions(array_combine(range(1, 31), range(1, 31)), $row['monthday']) . '</select></span>
+            <span data-show="time">' . $this->l('a las') . ' <input type="time" data-f="time" name="cron_time[' . $key . ']" class="form-control sm-inline" value="' . htmlspecialchars($row['time'], ENT_QUOTES, 'UTF-8') . '" style="width:120px;" /></span>';
     }
 
-    private function renderUrlRow($key, $row, $info)
+    private function renderTimeoutSelect($key, $row)
     {
-        $row_key = isset($row['key']) ? $row['key'] : '';
-        $row = SevimotorCronScheduler::normalize($row);
-        $url = $row['url'];
-
-        $test_link = '';
-        if ($url !== '') {
-            $test_link = '<a href="' . Tools::safeOutput($url) . '" target="_blank" rel="noopener" class="btn btn-default" title="' . $this->l('Abrir esta URL en una pestaña nueva') . '"><i class="icon-external-link"></i></a> ';
+        $options = array();
+        foreach (SevimotorCronScheduler::getTimeouts() as $seconds) {
+            $options[$seconds] = $seconds < 120 ? sprintf($this->l('%d segundos'), $seconds) : sprintf($this->l('%d minutos'), $seconds / 60);
         }
 
-        // Solo en filas guardadas: se ejecuta lo que hay en la base de datos
-        $run_button = '';
-        if ($row_key !== '' && $this->posted === null) {
-            $run_button = '<button type="button" class="btn btn-default sm-run-now" data-key="' . htmlspecialchars($row_key, ENT_QUOTES, 'UTF-8') . '" title="'
-                . $this->l('Ejecutar ahora, sin cambiar su programación') . '"><i class="icon-play"></i></button> ';
-        }
-
-        // Próxima ejecución, alineada al latido real en que se lanzará.
-        $next_html = '';
-        if ($url !== '' && !empty($row['enabled'])) {
-            $last_run_ts = isset($info['last_run_ts']) ? (int) $info['last_run_ts'] : 0;
-            $next_ts = SevimotorCronScheduler::nextRun($row, $last_run_ts, time());
-            if ($next_ts !== null) {
-                $next_ts = SevimotorCronScheduler::alignToTick(max($next_ts, time()), SevimotorCronRunner::getTickMinutes());
-                $next_html = ' <span class="text-muted"><i class="icon-time"></i> '
-                    . sprintf($this->l('Próxima: %s'), date('d/m/Y H:i', $next_ts)) . '</span>';
-            }
-        }
-
-        return '
-        <tr class="sm-url-row">
-            <td>' . $this->renderToggle($key, !empty($row['enabled'])) . '</td>
-            <td>
-                <input type="text" name="cron_name[' . $key . ']" class="form-control" maxlength="80" value="' . htmlspecialchars($row['name'], ENT_QUOTES, 'UTF-8') . '" placeholder="' . $this->l('Nombre de la tarea (opcional)') . '" style="margin-bottom:6px;font-weight:bold;" />
-                <input type="text" name="cron_url[' . $key . ']" class="form-control sm-url-input" value="' . Tools::safeOutput($url) . '" placeholder="https://..." />
-                ' . $this->renderScheduleControls($key, $row) . '
-                <div style="margin-top:6px;">' . $this->statusLabel($info, !empty($row['enabled'])) . $next_html . '</div>
-                <div class="sm-run-result" style="margin-top:6px;"></div>
-            </td>
-            <td class="text-right">
-                ' . $run_button . $test_link . '<button type="button" class="btn btn-default sevimotor-remove-row" title="' . $this->l('Quitar esta URL') . '"><i class="icon-trash"></i></button>
-            </td>
-        </tr>';
+        return '<select data-f="timeout" name="cron_timeout[' . $key . ']" class="form-control sm-inline">' . $this->renderOptions($options, $row['timeout']) . '</select>';
     }
 
     /**
@@ -573,23 +819,10 @@ class Sevimotorcrons extends Module
         $fields_form = array(
             'form' => array(
                 'legend' => array(
-                    'title' => $this->l('Gestor de crons'),
-                    'icon' => 'icon-time',
+                    'title' => $this->l('Configuración'),
+                    'icon' => 'icon-cogs',
                 ),
                 'input' => array(
-                    array(
-                        'type' => 'html',
-                        'name' => 'sevimotor_heartbeat',
-                        'label' => $this->l('Estado del cron maestro'),
-                        'html_content' => $this->renderHeartbeatStatus(),
-                    ),
-                    array(
-                        'type' => 'html',
-                        'name' => 'sevimotor_urls_table',
-                        'html_content' => $this->renderUrlsTable(),
-                        // Sin 'label', PrestaShop añade col-lg-offset-3: 9 + 3 = 12.
-                        'col' => 9,
-                    ),
                     array(
                         'type' => 'select',
                         'label' => $this->l('El cron maestro se ejecuta'),
@@ -653,7 +886,7 @@ class Sevimotorcrons extends Module
         $helper->module = $this;
         $helper->default_form_language = (int) Configuration::get('PS_LANG_DEFAULT');
         $helper->identifier = $this->identifier;
-        $helper->submit_action = 'submitSevimotorCrons';
+        $helper->submit_action = 'submitSevimotorConfig';
         // La URL ya lleva su token
         $helper->currentIndex = $this->getModuleUrl();
         $helper->token = '';
@@ -665,8 +898,6 @@ class Sevimotorcrons extends Module
                 'SEVIMOTOR_LOG_RETENTION_DAYS' => (int) $this->fieldValue('SEVIMOTOR_LOG_RETENTION_DAYS'),
                 'SEVIMOTOR_TICK_MINUTES' => $this->posted !== null ? $this->posted['SEVIMOTOR_TICK_MINUTES'] : SevimotorCronRunner::getTickMinutes(),
                 'SEVIMOTOR_NOTIFY_MISSED' => $this->posted !== null ? $this->posted['SEVIMOTOR_NOTIFY_MISSED'] : (SevimotorCronRunner::isMissedNotifyEnabled() ? 1 : 0),
-                'sevimotor_heartbeat' => '',
-                'sevimotor_urls_table' => '',
             ),
             'languages' => Language::getLanguages(false),
             'id_language' => $this->context->language->id,
@@ -713,14 +944,16 @@ class Sevimotorcrons extends Module
 
         $html = '<div class="panel" id="sevimotor_setup">';
         $html .= '<div class="panel-heading"><i class="icon-cogs"></i> ' . $this->l('Programar el cron en el servidor') . '</div>';
-        $html .= '<p>' . sprintf(
+        // Plegadas si ya funciona: solo hacen falta la primera vez
+        $html .= '<details' . ($this->isBeating() ? '' : ' open="open"') . '><summary>' . $this->l('Ver las instrucciones para Plesk, cPanel o por URL') . '</summary>';
+        $html .= '<p style="margin-top:10px;">' . sprintf(
             $this->l('Solo necesitas UNA tarea en el servidor, que se ejecute %s. Esa tarea es el "latido": en cada uno, el módulo revisa la lista y lanza únicamente las URLs a las que les toca.'),
             '<strong>' . ($tick === 1 ? $this->l('cada minuto') : sprintf($this->l('cada %d minutos'), $tick)) . '</strong>'
         ) . '</p>';
 
         $html .= '<ul class="nav nav-tabs sm-tabs" style="margin-top:15px;">';
         foreach ($tabs as $id => $label) {
-            $html .= '<li' . ($id === $active ? ' class="active"' : '') . '><a href="#sm-tab-' . $id . '" data-sm-tab="' . $id . '">' . $label
+            $html .= '<li' . ($id === $active ? ' class="active"' : '') . '><a href="#sm-tab-' . $id . '">' . $label
                 . (($id === 'plesk' && $is_plesk) || ($id === 'cpanel' && $is_cpanel) ? ' <span class="badge">' . $this->l('tu servidor') . '</span>' : '')
                 . '</a></li>';
         }
@@ -728,7 +961,7 @@ class Sevimotorcrons extends Module
         $html .= '<div class="tab-content" style="padding:15px 5px 0;">';
 
         /* ---------- Plesk ---------- */
-        $html .= '<div class="tab-pane sm-tab-pane' . ($active === 'plesk' ? ' active' : '') . '" id="sm-tab-plesk">';
+        $html .= '<div class="tab-pane' . ($active === 'plesk' ? ' active' : '') . '" id="sm-tab-plesk">';
         $html .= '<p><span class="label label-success">' . $this->l('Recomendado') . '</span> '
             . $this->l('Tarea de tipo "Ejecutar un script PHP": PHP se ejecuta directamente, sin pasar por el servidor web. El latido no ocupa ningún proceso de la web mientras dura, así que no compite con las visitas ni con los crons de los demás dominios del servidor.') . '</p>';
         $html .= '<ol style="padding-left:20px;line-height:1.7;">';
@@ -752,7 +985,7 @@ class Sevimotorcrons extends Module
         $cpanel_cmd = '/usr/local/bin/php ' . $cli_path . ' >/dev/null';
         $cpanel_cmd_ea = $cpanel_ea_php . ' ' . $cli_path . ' >/dev/null';
 
-        $html .= '<div class="tab-pane sm-tab-pane' . ($active === 'cpanel' ? ' active' : '') . '" id="sm-tab-cpanel">';
+        $html .= '<div class="tab-pane' . ($active === 'cpanel' ? ' active' : '') . '" id="sm-tab-cpanel">';
         $html .= '<p><span class="label label-success">' . $this->l('Recomendado') . '</span> '
             . $this->l('Igual que en Plesk: el cron ejecuta PHP directamente, sin pasar por el servidor web.') . '</p>';
         $html .= '<ol style="padding-left:20px;line-height:1.7;">';
@@ -776,7 +1009,7 @@ class Sevimotorcrons extends Module
         $html .= '</div>';
 
         /* ---------- URL ---------- */
-        $html .= '<div class="tab-pane sm-tab-pane' . ($active === 'url' ? ' active' : '') . '" id="sm-tab-url">';
+        $html .= '<div class="tab-pane' . ($active === 'url' ? ' active' : '') . '" id="sm-tab-url">';
         $html .= '<div class="alert alert-info">' . $this->l('Pensado para tiendas con pocas tareas o alojamientos que no permiten ejecutar PHP desde el cron. Cada latido es una visita a la web que ocupa un proceso durante toda la ejecución, incluidas las esperas de los reintentos. Con muchas tareas, o varios dominios en el mismo servidor, puede saturarlo: en ese caso usa el script PHP.') . '</div>';
         $html .= '<p><strong>' . $this->l('URL maestra:') . '</strong></p>';
         $html .= '<div class="input-group" style="margin:6px 0 15px;">'
@@ -796,6 +1029,7 @@ class Sevimotorcrons extends Module
         $html .= '</div>';
 
         $html .= '</div>'; // tab-content
+        $html .= '</details>';
         $html .= '</div>'; // panel
 
         return $html;
@@ -806,168 +1040,11 @@ class Sevimotorcrons extends Module
         $log_tail = $this->readLogTail(200);
 
         $html = '<div class="panel">';
-        $html .= '<div class="panel-heading"><i class="icon-list"></i> ' . $this->l('Log de ejecuciones') . '</div>';
-        $html .= '<pre style="background:#2b2f38;color:#7ddd7d;padding:15px;border-radius:4px;max-height:350px;overflow:auto;white-space:pre-wrap;font-size:12px;margin:0;">'
+        $html .= '<div class="panel-heading"><i class="icon-list"></i> ' . $this->l('Log de ejecuciones') . ' <small>' . $this->l('(lo más reciente, arriba)') . '</small></div>';
+        $html .= '<pre class="sm-log">'
             . htmlspecialchars($log_tail, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</pre>';
         $html .= '</div>';
 
         return $html;
-    }
-
-    private function renderScript()
-    {
-        $confirm_text = addslashes($this->l('¿Quitar esta URL de la lista?'));
-        $unit_minutes = addslashes($this->l('minutos'));
-        $unit_hours = addslashes($this->l('horas'));
-        $js = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
-        $run_url = json_encode($this->getModuleUrl(), $js);
-        $run_wait = json_encode('Ejecutando…');
-        $run_unsaved = json_encode('Has cambiado esta URL: guarda antes de ejecutarla.');
-        $run_lost = json_encode('El servidor ha dejado de esperar, pero la URL puede seguir en marcha. Recarga la página dentro de un rato para ver el resultado.');
-        $copied_text = addslashes($this->l('Copiado'));
-
-        return '
-        <script type="text/javascript">
-            (function () {
-                /* ---------- Filas de URLs ---------- */
-                var addBtn = document.getElementById("sevimotor_add_row");
-                var list = document.getElementById("sevimotor_urls_list");
-                var tplHolder = document.getElementById("sevimotor_row_template");
-                var emptyRow = document.getElementById("sevimotor_empty_row");
-                var nextRowKey = 1000000;
-
-                function applyFreq(row) {
-                    var select = row.querySelector(".sm-freq");
-                    if (!select) { return; }
-                    var freq = select.value;
-                    var show = {
-                        interval: (freq === "minutes" || freq === "hours"),
-                        weekday: (freq === "weekly"),
-                        monthday: (freq === "monthly"),
-                        time: (freq === "daily" || freq === "weekly" || freq === "monthly")
-                    };
-                    row.querySelectorAll(".sm-f").forEach(function (el) {
-                        var kind = null;
-                        if (el.classList.contains("sm-f-interval")) { kind = "interval"; }
-                        else if (el.classList.contains("sm-f-weekday")) { kind = "weekday"; }
-                        else if (el.classList.contains("sm-f-monthday")) { kind = "monthday"; }
-                        else if (el.classList.contains("sm-f-time")) { kind = "time"; }
-                        el.style.display = (kind && show[kind]) ? "inline-block" : "none";
-                    });
-                    var unit = row.querySelector(".sm-f-unit");
-                    if (unit) {
-                        unit.textContent = (freq === "hours") ? "' . $unit_hours . '" : "' . $unit_minutes . '";
-                    }
-                }
-
-                function bindRow(row) {
-                    var btn = row.querySelector(".sevimotor-remove-row");
-                    if (btn) {
-                        btn.addEventListener("click", function () {
-                            var input = row.querySelector(".sm-url-input");
-                            if (input && input.value.trim() !== "" && !window.confirm("' . $confirm_text . '")) {
-                                return;
-                            }
-                            row.parentNode.removeChild(row);
-                        });
-                    }
-                    var select = row.querySelector(".sm-freq");
-                    if (select) {
-                        select.addEventListener("change", function () { applyFreq(row); });
-                    }
-                    applyFreq(row);
-                }
-
-                if (list) {
-                    list.querySelectorAll("tr.sm-url-row").forEach(bindRow);
-                }
-
-                if (addBtn && tplHolder && list) {
-                    addBtn.addEventListener("click", function () {
-                        if (emptyRow && emptyRow.parentNode) {
-                            emptyRow.parentNode.removeChild(emptyRow);
-                            emptyRow = null;
-                        }
-                        var key = nextRowKey++;
-                        var row = tplHolder.content.cloneNode(true).querySelector(".sm-url-row");
-                        row.innerHTML = row.innerHTML.split("__ROWKEY__").join(key);
-                        list.appendChild(row);
-                        bindRow(row);
-                        var input = row.querySelector(".sm-url-input");
-                        if (input) { input.focus(); }
-                    });
-                }
-
-                /* ---------- "Ejecutar ahora" ---------- */
-                function runResult(box, css, text) {
-                    box.innerHTML = "";
-                    var label = document.createElement("span");
-                    label.className = css;
-                    label.textContent = text;
-                    box.appendChild(label);
-                }
-                document.querySelectorAll(".sm-run-now").forEach(function (btn) {
-                    btn.addEventListener("click", function () {
-                        var row = btn.closest("tr");
-                        var box = row.querySelector(".sm-run-result");
-                        var input = row.querySelector(".sm-url-input");
-                        if (input.value !== input.defaultValue) {
-                            runResult(box, "text-warning", ' . $run_unsaved . ');
-                            return;
-                        }
-                        btn.disabled = true;
-                        runResult(box, "text-muted", ' . $run_wait . ');
-                        var xhr = new XMLHttpRequest();
-                        xhr.open("POST", ' . $run_url . ');
-                        xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
-                        xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
-                        xhr.onloadend = function () {
-                            btn.disabled = false;
-                            var data = null;
-                            try { data = JSON.parse(xhr.responseText); } catch (err) {}
-                            if (data && data.text) {
-                                runResult(box, data.ok ? "text-success" : "text-danger", data.text);
-                            } else {
-                                runResult(box, "text-warning", ' . $run_lost . ' + " (HTTP " + xhr.status + ")");
-                            }
-                        };
-                        xhr.send("sevimotor_run_now=1&sevimotor_key=" + encodeURIComponent(btn.getAttribute("data-key")));
-                    });
-                });
-
-                /* ---------- Pestañas de instrucciones ---------- */
-                document.querySelectorAll(".sm-tabs a[data-sm-tab]").forEach(function (link) {
-                    link.addEventListener("click", function (e) {
-                        e.preventDefault();
-                        var id = link.getAttribute("data-sm-tab");
-                        document.querySelectorAll(".sm-tabs li").forEach(function (li) { li.classList.remove("active"); });
-                        link.parentNode.classList.add("active");
-                        document.querySelectorAll(".sm-tab-pane").forEach(function (p) {
-                            p.classList.toggle("active", p.id === "sm-tab-" + id);
-                        });
-                    });
-                });
-
-                /* ---------- Botones "Copiar" ---------- */
-                document.querySelectorAll(".sm-copy-btn").forEach(function (btn) {
-                    btn.addEventListener("click", function () {
-                        var group = btn.closest(".input-group");
-                        var src = group ? group.querySelector(".sm-copy-src") : null;
-                        if (!src) { return; }
-                        var done = function () {
-                            var original = btn.innerHTML;
-                            btn.innerHTML = "<i class=\"icon-check\"></i> ' . $copied_text . '";
-                            setTimeout(function () { btn.innerHTML = original; }, 1500);
-                        };
-                        if (navigator.clipboard && window.isSecureContext) {
-                            navigator.clipboard.writeText(src.value).then(done);
-                        } else {
-                            src.select();
-                            try { document.execCommand("copy"); done(); } catch (err) {}
-                        }
-                    });
-                });
-            })();
-        </script>';
     }
 }
