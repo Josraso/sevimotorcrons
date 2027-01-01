@@ -1,5 +1,17 @@
 # Cambios
 
+## 7.4.0 — 2027-01-01
+
+- Pantalla nueva con tres pestañas: Crons, Log y Configuración. El estado del cron maestro está siempre a la vista.
+- Cada cron ocupa una línea con su nombre, cuándo se ejecuta, el último resultado y la próxima vez. Sus campos se abren al pulsar el lápiz.
+- Los crons que fallan salen arriba, en rojo y con el motivo, y hay un contador de errores.
+- Buscador y filtro de crons con error o desactivados.
+- Botón para duplicar un cron.
+- Activar, desactivar o quitar un cron se guarda al momento.
+- El log empieza por lo más reciente.
+- Las instrucciones del servidor están plegadas cuando el cron ya funciona.
+- Aviso si el servidor recorta el formulario por tener muchos crons, en vez de perder los últimos.
+
 ## 7.3.0 — 2027-01-01
 
 - Cada URL puede llevar un nombre. Se escribe encima de la dirección y sale también en el registro, en los correos y en los resultados.
