@@ -414,12 +414,12 @@ class SevimotorCronRunner
         }
 
         foreach ($disabled as $row) {
-            $result['results'][] = array('url' => $row['url'], 'status' => 'skipped', 'detail' => '');
+            $result['results'][] = array('url' => SevimotorCronScheduler::label($row), 'status' => 'skipped', 'detail' => '');
         }
 
         foreach ($pending as $p) {
             $result['results'][] = array(
-                'url' => $p['row']['url'],
+                'url' => SevimotorCronScheduler::label($p['row']),
                 'status' => 'pending',
                 'detail' => $p['next'] !== null ? 'próxima: ' . $this->fmtNext($p['next'], $tick) : '',
             );
@@ -464,18 +464,18 @@ class SevimotorCronRunner
             $this->logLine($result, '[AVISO] ' . $missed);
         }
         foreach ($disabled as $row) {
-            $this->logLine($result, '[OMITIDA] ' . $row['url'] . ' (desactivada)');
+            $this->logLine($result, '[OMITIDA] ' . SevimotorCronScheduler::label($row) . ' (desactivada)');
         }
         foreach ($pending as $p) {
             $next_txt = $p['next'] !== null ? $this->fmtNext($p['next'], $tick) : '-';
-            $this->logLine($result, '[NO TOCA] ' . $p['row']['url'] . ' (próxima: ' . $next_txt . ')');
+            $this->logLine($result, '[NO TOCA] ' . SevimotorCronScheduler::label($p['row']) . ' (próxima: ' . $next_txt . ')');
         }
 
         $max_retries = max(0, (int) self::conf('SEVIMOTOR_CRON_RETRIES'));
         $retry_wait = max(0, (int) self::conf('SEVIMOTOR_CRON_RETRY_WAIT'));
 
         foreach ($due as $row) {
-            $url = $row['url'];
+            $label = SevimotorCronScheduler::label($row);
             $last = isset($status_map[$row['key']]['last_run_ts']) ? (int) $status_map[$row['key']]['last_run_ts'] : 0;
 
             $attempt = 0;
@@ -484,7 +484,7 @@ class SevimotorCronRunner
 
             do {
                 $attempt++;
-                list($http_code, $curl_error, $may_be_running) = $this->fetchUrl($url, $row['timeout']);
+                list($http_code, $curl_error, $may_be_running) = $this->fetchUrl($row['url'], $row['timeout']);
                 $is_ok = $http_code >= 200 && $http_code < 300;
 
                 // Si puede seguir en marcha al otro lado, reintentar la lanzaría por duplicado
@@ -498,7 +498,7 @@ class SevimotorCronRunner
                         $attempt,
                         $max_retries,
                         $http_code ? $http_code : 'sin respuesta',
-                        $url,
+                        $label,
                         $curl_error
                     ));
                     if ($retry_wait > 0) {
@@ -511,13 +511,13 @@ class SevimotorCronRunner
             $before = isset($status_map[$row['key']]) ? $status_map[$row['key']] : array();
 
             if ($is_ok) {
-                $this->logLine($result, sprintf('[OK] HTTP %d -> %s (intento %d)', $http_code, $url, $attempt));
+                $this->logLine($result, sprintf('[OK] HTTP %d -> %s (intento %d)', $http_code, $label, $attempt));
                 $info = $this->buildInfo(true, $http_code, $attempt > 1 ? sprintf('tras %d intentos', $attempt) : '', $mark, $before);
                 if (!empty($before['alerted'])) {
-                    $recovered[] = 'Vuelve a funcionar: ' . $url . (!empty($before['fail_since']) ? ' (fallaba desde el ' . $before['fail_since'] . ')' : '');
+                    $recovered[] = 'Vuelve a funcionar: ' . $label . (!empty($before['fail_since']) ? ' (fallaba desde el ' . $before['fail_since'] . ')' : '');
                 }
                 $result['results'][] = array(
-                    'url' => $url,
+                    'url' => $label,
                     'status' => 'ok',
                     'detail' => $attempt > 1 ? sprintf('tras %d intentos', $attempt) : '',
                 );
@@ -525,7 +525,7 @@ class SevimotorCronRunner
                 $message = sprintf(
                     'HTTP %s -> %s | Detalle: %s | Intentos: %d',
                     $http_code ? $http_code : 'sin respuesta',
-                    $url,
+                    $label,
                     $curl_error,
                     $attempt
                 );
@@ -538,7 +538,7 @@ class SevimotorCronRunner
                 $result['failed']++;
                 $info = $this->buildInfo(false, $http_code, $curl_error !== '' ? $curl_error : ('HTTP ' . $http_code), $mark, $before);
                 $result['results'][] = array(
-                    'url' => $url,
+                    'url' => $label,
                     'status' => 'error',
                     'detail' => 'HTTP ' . ($http_code ? $http_code : '—') . ($curl_error !== '' ? ' — ' . $curl_error : ''),
                 );
@@ -603,7 +603,7 @@ class SevimotorCronRunner
         $before = isset($map[$key]) ? $map[$key] : array();
         $mark = isset($before['last_run_ts']) ? (int) $before['last_run_ts'] : 0;
         $this->saveStatus($key, $this->buildInfo($is_ok, $http_code, $is_ok ? 'a mano' : $text, $mark, $before));
-        $this->logLine($log, ($is_ok ? '[OK] ' : '[ERROR] ') . $text . ' -> ' . $row['url']);
+        $this->logLine($log, ($is_ok ? '[OK] ' : '[ERROR] ') . $text . ' -> ' . SevimotorCronScheduler::label($row));
         $this->writeLog("\n");
 
         flock($lock, LOCK_UN);
