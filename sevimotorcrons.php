@@ -16,7 +16,7 @@ class Sevimotorcrons extends Module
     {
         $this->name = 'sevimotorcrons';
         $this->tab = 'administration';
-        $this->version = '7.2.0';
+        $this->version = '7.3.0';
         $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -130,6 +130,7 @@ class Sevimotorcrons extends Module
 
         if (Tools::isSubmit('submitSevimotorCrons')) {
             $raw_urls = Tools::getValue('cron_url', array());
+            $raw_name = Tools::getValue('cron_name', array());
             $raw_enabled = Tools::getValue('cron_enabled', array());
             $raw_freq = Tools::getValue('cron_freq', array());
             $raw_interval = Tools::getValue('cron_interval', array());
@@ -174,6 +175,7 @@ class Sevimotorcrons extends Module
                     }
                     $row = SevimotorCronScheduler::normalize(array(
                         'url' => $url,
+                        'name' => isset($raw_name[$key]) ? $raw_name[$key] : '',
                         'enabled' => isset($raw_enabled[$key]) && $raw_enabled[$key] == '1',
                         'freq' => isset($raw_freq[$key]) ? $raw_freq[$key] : SevimotorCronScheduler::FREQ_ALWAYS,
                         'interval' => isset($raw_interval[$key]) ? (int) $raw_interval[$key] : 15,
@@ -428,7 +430,7 @@ class Sevimotorcrons extends Module
         $html .= '<table class="table" id="sevimotor_urls_table" style="table-layout:fixed;width:100%;margin-bottom:10px;">';
         $html .= '<thead><tr>';
         $html .= '<th style="width:110px;">' . $this->l('Activa') . '</th>';
-        $html .= '<th>' . $this->l('URL y programación') . '</th>';
+        $html .= '<th>' . $this->l('Nombre, URL y programación') . '</th>';
         $html .= '<th class="text-right" style="width:150px;">' . $this->l('Acciones') . '</th>';
         $html .= '</tr></thead><tbody id="sevimotor_urls_list">';
 
@@ -542,6 +544,7 @@ class Sevimotorcrons extends Module
         <tr class="sm-url-row">
             <td>' . $this->renderToggle($key, !empty($row['enabled'])) . '</td>
             <td>
+                <input type="text" name="cron_name[' . $key . ']" class="form-control" maxlength="80" value="' . htmlspecialchars($row['name'], ENT_QUOTES, 'UTF-8') . '" placeholder="' . $this->l('Nombre de la tarea (opcional)') . '" style="margin-bottom:6px;font-weight:bold;" />
                 <input type="text" name="cron_url[' . $key . ']" class="form-control sm-url-input" value="' . Tools::safeOutput($url) . '" placeholder="https://..." />
                 ' . $this->renderScheduleControls($key, $row) . '
                 <div style="margin-top:6px;">' . $this->statusLabel($info, !empty($row['enabled'])) . $next_html . '</div>

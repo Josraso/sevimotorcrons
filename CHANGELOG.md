@@ -1,5 +1,9 @@
 # Cambios
 
+## 7.3.0 — 2027-01-01
+
+- Cada URL puede llevar un nombre. Se escribe encima de la dirección y sale también en el registro, en los correos y en los resultados.
+
 ## 7.2.0 — 2027-01-01
 
 - Los avisos llegan cuando una URL empieza a fallar y cuando se recupera, no en cada ejecución fallida. Si el correo no sale, se vuelve a intentar en el siguiente fallo.

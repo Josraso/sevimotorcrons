@@ -56,6 +56,7 @@ class SevimotorCronScheduler
 
         $out = array(
             'url' => isset($row['url']) ? trim($row['url']) : '',
+            'name' => isset($row['name']) && is_string($row['name']) ? self::cleanName($row['name']) : '',
             'enabled' => !empty($row['enabled']),
             'freq' => isset($row['freq']) ? (string) $row['freq'] : self::FREQ_ALWAYS,
             'interval' => isset($row['interval']) ? (int) $row['interval'] : 15,
@@ -123,6 +124,18 @@ class SevimotorCronScheduler
             default:
                 return $a['time'] === $b['time'];
         }
+    }
+
+    /** Nombre en una sola línea, sin etiquetas y de 80 caracteres como mucho. */
+    private static function cleanName($name)
+    {
+        return trim(Tools::substr(trim(preg_replace('/[\x00-\x1F<>]+/', ' ', $name)), 0, 80));
+    }
+
+    /** Cómo se muestra una fila en el log, los correos y los resultados. */
+    public static function label($row)
+    {
+        return !empty($row['name']) ? $row['name'] . ' (' . $row['url'] . ')' : $row['url'];
     }
 
     public static function floorMinute($ts)
