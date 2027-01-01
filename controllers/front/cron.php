@@ -1,11 +1,15 @@
 <?php
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 require_once _PS_MODULE_DIR_ . 'sevimotorcrons/classes/SevimotorCronRunner.php';
 
 /**
  * Lanzador por URL. Toda la lógica está en SevimotorCronRunner, compartida con
  * el lanzador por línea de comandos (cron_cli.php).
  */
-class SevimotorCronsCronModuleFrontController extends ModuleFrontController
+class SevimotorcronsCronModuleFrontController extends ModuleFrontController
 {
     public function initContent()
     {
@@ -34,6 +38,16 @@ class SevimotorCronsCronModuleFrontController extends ModuleFrontController
         $this->outputResults($result);
     }
 
+    /** En mantenimiento el cron sigue latiendo, igual que por línea de comandos */
+    protected function displayMaintenancePage()
+    {
+    }
+
+    /** El bloqueo por países es para visitas, no para el cron */
+    protected function displayRestrictedCountryPage()
+    {
+    }
+
     private function t($string)
     {
         return $this->module->l($string, 'cron');
@@ -49,6 +63,7 @@ class SevimotorCronsCronModuleFrontController extends ModuleFrontController
             http_response_code($http_status);
             header('Content-Type: text/html; charset=UTF-8');
             header('Cache-Control: no-store, no-cache, must-revalidate');
+            header('X-Robots-Tag: noindex, nofollow');
         }
 
         echo '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>' . htmlspecialchars($title) . '</title>';

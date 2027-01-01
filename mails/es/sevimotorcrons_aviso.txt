@@ -1,0 +1,5 @@
+Se han detectado incidencias en los crons de {dominio} el {fecha}:
+
+{incidencias_txt}
+
+Lanzado por: {origen}. Puedes ver el registro completo en la configuración del módulo Sevimotor Gestor Avanzado de Crons.
