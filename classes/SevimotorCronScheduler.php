@@ -1,4 +1,8 @@
 <?php
+if (!defined('_PS_VERSION_')) {
+    exit;
+}
+
 /**
  * Lógica de programación por URL, compartida entre el panel de administración
  * (para mostrar la próxima ejecución) y el motor del cron (para decidir si toca
@@ -76,6 +80,41 @@ class SevimotorCronScheduler
         return $out;
     }
 
+    /**
+     * ¿Se lanza a una hora fija (diaria, semanal o mensual)?
+     */
+    public static function isFixedTime($row)
+    {
+        return in_array($row['freq'], array(self::FREQ_DAILY, self::FREQ_WEEKLY, self::FREQ_MONTHLY), true);
+    }
+
+    /**
+     * ¿Tienen las dos filas la misma programación? Solo cuentan los campos que
+     * usa su frecuencia (el día de la semana da igual en una diaria).
+     */
+    public static function sameSchedule($a, $b)
+    {
+        $a = self::normalize($a);
+        $b = self::normalize($b);
+        if ($a['freq'] !== $b['freq']) {
+            return false;
+        }
+
+        switch ($a['freq']) {
+            case self::FREQ_ALWAYS:
+                return true;
+            case self::FREQ_MINUTES:
+            case self::FREQ_HOURS:
+                return $a['interval'] === $b['interval'];
+            case self::FREQ_WEEKLY:
+                return $a['time'] === $b['time'] && $a['weekday'] === $b['weekday'];
+            case self::FREQ_MONTHLY:
+                return $a['time'] === $b['time'] && $a['monthday'] === $b['monthday'];
+            default:
+                return $a['time'] === $b['time'];
+        }
+    }
+
     public static function floorMinute($ts)
     {
         $ts = (int) $ts;
@@ -122,7 +161,8 @@ class SevimotorCronScheduler
 
         if ($row['freq'] === self::FREQ_WEEKLY) {
             for ($i = 0; $i < 8; $i++) {
-                $day_ts = $now_ts - ($i * 86400);
+                // Por días de calendario: restar 86400 s se salta un día en el cambio de hora
+                $day_ts = mktime(12, 0, 0, (int) date('n', $now_ts), (int) date('j', $now_ts) - $i, (int) date('Y', $now_ts));
                 if ((int) date('N', $day_ts) !== $row['weekday']) {
                     continue;
                 }
@@ -173,7 +213,7 @@ class SevimotorCronScheduler
 
         if ($row['freq'] === self::FREQ_WEEKLY) {
             for ($i = 0; $i < 8; $i++) {
-                $day_ts = $now_ts + ($i * 86400);
+                $day_ts = mktime(12, 0, 0, (int) date('n', $now_ts), (int) date('j', $now_ts) + $i, (int) date('Y', $now_ts));
                 if ((int) date('N', $day_ts) !== $row['weekday']) {
                     continue;
                 }
@@ -300,7 +340,8 @@ class SevimotorCronScheduler
                     : $now_ts;
 
             default:
-                return self::nextOccurrence($row, $now_ts);
+                // Si la hora prevista ya pasó y no se ha ejecutado, sale en el próximo latido
+                return self::isDue($row, $last_run_ts, $now_ts) ? $now_ts : self::nextOccurrence($row, $now_ts);
         }
     }
 }

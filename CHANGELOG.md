@@ -1,0 +1,30 @@
+# Cambios
+
+## 7.1.0 — 2027-01-01
+
+**Arreglos**
+
+- Una URL diaria, semanal o mensual recién añadida (o a la que se le cambia la hora) ya no se lanza en el siguiente latido: espera a su hora.
+- Si una URL tarda demasiado en responder, ya no se reintenta: seguía en marcha y se lanzaba por duplicado. Se avisa de que no terminó a tiempo.
+- Guardar la configuración mientras el cron está trabajando ya no se pierde ni se mezcla con los resultados de ese latido.
+- Si al guardar hay un dato mal, el formulario conserva todo lo que habías escrito.
+- El formulario guarda bien en PrestaShop 8 y 9.
+- Se puede poner la misma URL varias veces con horarios distintos.
+- Se admiten direcciones con corchetes o exclamaciones, y se rechazan las que no empiezan por http:// o https://.
+- Con la tienda en mantenimiento, el cron lanzado por URL sigue funcionando.
+- La «Próxima» ejecución que se muestra es la real cuando una URL va con retraso, y las semanales no se saltan un día en el cambio de hora.
+- Una URL desactivada conserva el resultado de su última ejecución.
+- En multitienda, el panel y el cron usan los mismos ajustes.
+
+**Mejoras**
+
+- Los avisos salen con el correo configurado en la tienda (SMTP incluido). Si falla, se usa el del servidor y se anota en el registro.
+- El registro, que contiene las claves de los crons, ya no está en una dirección adivinable.
+- Aviso en la configuración si la carpeta del registro no tiene permisos de escritura.
+- Cualquier respuesta 2xx cuenta como correcta, no solo la 200.
+- Actualizaciones desde la propia tienda.
+
+## 7.0.0
+
+- Una sola tarea en el servidor, por script PHP o por URL, con frecuencia propia para cada URL.
+- Reintentos, registro, detección de latidos perdidos y aviso por correo.
