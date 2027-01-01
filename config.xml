@@ -2,7 +2,7 @@
 <module>
     <name>sevimotorcrons</name>
     <displayName><![CDATA[Sevimotor Gestor Avanzado de Crons]]></displayName>
-    <version><![CDATA[7.1.0]]></version>
+    <version><![CDATA[7.2.0]]></version>
     <description><![CDATA[Ejecuta múltiples URLs de cron desde una sola tarea del servidor (script PHP o URL), cada una con su propia frecuencia, con reintentos, log, detección de latidos perdidos y aviso por email.]]></description>
     <author><![CDATA[josra]]></author>
     <tab><![CDATA[administration]]></tab>

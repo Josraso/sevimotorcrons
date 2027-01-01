@@ -1,4 +1,4 @@
-Se han detectado incidencias en los crons de {dominio} el {fecha}:
+{intro} {dominio} el {fecha}:
 
 {incidencias_txt}
 
