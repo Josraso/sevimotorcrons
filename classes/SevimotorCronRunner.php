@@ -21,9 +21,6 @@ class SevimotorCronRunner
     /** La purga por antigüedad se hace como mucho una vez por hora. */
     const PURGE_EVERY_SECONDS = 3600;
 
-    /** Segundos que se espera la respuesta de cada URL. */
-    const URL_TIMEOUT = 90;
-
     protected $source;
     protected $logs_dir;
     protected $log_file;
@@ -240,21 +237,62 @@ class SevimotorCronRunner
      */
     protected function saveStatus($key, array $info)
     {
-        $raw = Db::getInstance()->getValue(
-            'SELECT `value` FROM `' . _DB_PREFIX_ . 'configuration`'
-            . ' WHERE `name` = \'SEVIMOTOR_CRON_STATUS\' AND (`id_shop` IS NULL OR `id_shop` = 0) AND (`id_shop_group` IS NULL OR `id_shop_group` = 0)',
-            false
-        );
-        $map = json_decode((string) $raw, true);
-        if (!is_array($map)) {
-            $map = array();
-        }
+        $map = $this->readStatusNow();
         // Si al guardar se ha fijado una marca posterior (cambio de horario), manda esa
         if (isset($map[$key]['last_run_ts'])) {
             $info['last_run_ts'] = max($info['last_run_ts'], (int) $map[$key]['last_run_ts']);
         }
         $map[$key] = $info;
         Configuration::updateGlobalValue('SEVIMOTOR_CRON_STATUS', self::encode($map));
+    }
+
+    /** Mapa de estados leído de la base de datos, sin la caché de Configuration */
+    protected function readStatusNow()
+    {
+        $raw = Db::getInstance()->getValue(
+            'SELECT `value` FROM `' . _DB_PREFIX_ . 'configuration`'
+            . ' WHERE `name` = \'SEVIMOTOR_CRON_STATUS\' AND (`id_shop` IS NULL OR `id_shop` = 0) AND (`id_shop_group` IS NULL OR `id_shop_group` = 0)',
+            false
+        );
+        $map = json_decode((string) $raw, true);
+
+        return is_array($map) ? $map : array();
+    }
+
+    /**
+     * Apunta que el fallo de estas filas ya se ha avisado. Solo se llama si el
+     * correo ha salido: si no, se vuelve a intentar en el siguiente fallo.
+     */
+    protected function markAlerted(array $keys)
+    {
+        $map = $this->readStatusNow();
+        foreach ($keys as $key) {
+            if (isset($map[$key])) {
+                $map[$key]['alerted'] = 1;
+            }
+        }
+        Configuration::updateGlobalValue('SEVIMOTOR_CRON_STATUS', self::encode($map));
+    }
+
+    /**
+     * Estado que se guarda de una fila tras ejecutarla. Mientras siga fallando
+     * conserva desde cuándo falla y si ya se avisó.
+     */
+    protected function buildInfo($is_ok, $http_code, $message, $mark, array $before)
+    {
+        $info = array(
+            'status' => $is_ok ? 'ok' : 'error',
+            'http_code' => $http_code,
+            'message' => $message,
+            'last_run' => date('d/m/Y H:i:s'),
+            'last_run_ts' => $mark,
+        );
+        if (!$is_ok) {
+            $info['fail_since'] = !empty($before['fail_since']) ? $before['fail_since'] : $info['last_run'];
+            $info['alerted'] = empty($before['alerted']) ? 0 : 1;
+        }
+
+        return $info;
     }
 
     public static function getAllowedTicks()
@@ -388,6 +426,8 @@ class SevimotorCronRunner
         }
 
         $alerts = array();
+        $recovered = array();
+        $to_mark = array();
         if ($missed !== null && self::isMissedNotifyEnabled()) {
             $alerts[] = $missed;
         }
@@ -444,7 +484,7 @@ class SevimotorCronRunner
 
             do {
                 $attempt++;
-                list($http_code, $curl_error, $may_be_running) = $this->fetchUrl($url);
+                list($http_code, $curl_error, $may_be_running) = $this->fetchUrl($url, $row['timeout']);
                 $is_ok = $http_code >= 200 && $http_code < 300;
 
                 // Si puede seguir en marcha al otro lado, reintentar la lanzaría por duplicado
@@ -468,16 +508,14 @@ class SevimotorCronRunner
             } while ($attempt <= $max_retries);
 
             $mark = SevimotorCronScheduler::runMark($row, $last, $now_ts);
+            $before = isset($status_map[$row['key']]) ? $status_map[$row['key']] : array();
 
             if ($is_ok) {
                 $this->logLine($result, sprintf('[OK] HTTP %d -> %s (intento %d)', $http_code, $url, $attempt));
-                $info = array(
-                    'status' => 'ok',
-                    'http_code' => $http_code,
-                    'message' => $attempt > 1 ? sprintf('tras %d intentos', $attempt) : '',
-                    'last_run' => date('d/m/Y H:i:s'),
-                    'last_run_ts' => $mark,
-                );
+                $info = $this->buildInfo(true, $http_code, $attempt > 1 ? sprintf('tras %d intentos', $attempt) : '', $mark, $before);
+                if (!empty($before['alerted'])) {
+                    $recovered[] = 'Vuelve a funcionar: ' . $url . (!empty($before['fail_since']) ? ' (fallaba desde el ' . $before['fail_since'] . ')' : '');
+                }
                 $result['results'][] = array(
                     'url' => $url,
                     'status' => 'ok',
@@ -492,15 +530,13 @@ class SevimotorCronRunner
                     $attempt
                 );
                 $this->logLine($result, '[ERROR] ' . $message);
-                $alerts[] = ($may_be_running ? 'No ha terminado a tiempo (no se reintenta para no lanzarla dos veces): ' : 'Fallo tras agotar los reintentos: ') . $message;
+// Se avisa al empezar a fallar, no en cada ejecución
+                if (empty($before['alerted'])) {
+                    $alerts[] = ($may_be_running ? 'No ha terminado a tiempo (no se reintenta para no lanzarla dos veces): ' : 'Fallo tras agotar los reintentos: ') . $message;
+                    $to_mark[] = $row['key'];
+                }
                 $result['failed']++;
-                $info = array(
-                    'status' => 'error',
-                    'http_code' => $http_code,
-                    'message' => $curl_error !== '' ? $curl_error : ('HTTP ' . $http_code),
-                    'last_run' => date('d/m/Y H:i:s'),
-                    'last_run_ts' => $mark,
-                );
+                $info = $this->buildInfo(false, $http_code, $curl_error !== '' ? $curl_error : ('HTTP ' . $http_code), $mark, $before);
                 $result['results'][] = array(
                     'url' => $url,
                     'status' => 'error',
@@ -516,11 +552,64 @@ class SevimotorCronRunner
         $this->logLine($result, '=== Fin de ejecución: ' . date('d/m/Y H:i:s') . ' ===');
         $this->writeLog("\n");
 
-        if (!empty($alerts)) {
-            $this->sendAlertEmail($alerts);
+        if ((!empty($alerts) || !empty($recovered)) && $this->sendAlertEmail($alerts, $recovered) && !empty($to_mark)) {
+            $this->markAlerted($to_mark);
         }
 
         $result['state'] = 'done';
+    }
+
+    /**
+     * Lanza una sola URL a mano, desde la configuración, sin cambiar su
+     * programación y sin reintentos ni correos: el resultado se ve en pantalla.
+     *
+     * @return array(ok, texto)
+     */
+    public function runOne($key)
+    {
+        @set_time_limit(0);
+        @ignore_user_abort(true);
+
+        $row = null;
+        foreach (self::withKeys(self::getUrlsList()) as $candidate) {
+            if ($candidate['key'] === $key) {
+                $row = $candidate;
+                break;
+            }
+        }
+        if ($row === null) {
+            return array(false, 'Esta URL no está guardada. Guarda la configuración y vuelve a probar.');
+        }
+
+        // El mismo bloqueo que el latido: así no se lanza dos veces a la vez
+        $lock = @fopen($this->lock_file, 'c');
+        if ($lock === false) {
+            return array(false, 'No se pudo abrir el fichero de bloqueo: revisa los permisos de ' . $this->logs_dir . '.');
+        }
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+
+            return array(false, 'El cron está trabajando en este momento. Espera a que termine y vuelve a probar.');
+        }
+
+        $start = time();
+        $log = array('lines' => array());
+        $this->logLine($log, '=== Ejecución iniciada: ' . date('d/m/Y H:i:s') . ' === (a mano)');
+        list($http_code, $error) = $this->fetchUrl($row['url'], $row['timeout']);
+        $is_ok = $http_code >= 200 && $http_code < 300;
+        $text = 'HTTP ' . ($http_code ? $http_code : 'sin respuesta') . ($error !== '' ? ' — ' . $error : '');
+
+        $map = $this->readStatusNow();
+        $before = isset($map[$key]) ? $map[$key] : array();
+        $mark = isset($before['last_run_ts']) ? (int) $before['last_run_ts'] : 0;
+        $this->saveStatus($key, $this->buildInfo($is_ok, $http_code, $is_ok ? 'a mano' : $text, $mark, $before));
+        $this->logLine($log, ($is_ok ? '[OK] ' : '[ERROR] ') . $text . ' -> ' . $row['url']);
+        $this->writeLog("\n");
+
+        flock($lock, LOCK_UN);
+        fclose($lock);
+
+        return array($is_ok, sprintf('%s (%d s)', $text, time() - $start));
     }
 
     /* ------------------------------------------------------------------ */
@@ -573,12 +662,12 @@ class SevimotorCronRunner
     /**
      * Petición a una URL hija. Devuelve array(http_code, error, puede_seguir_en_marcha).
      */
-    protected function fetchUrl($url)
+    protected function fetchUrl($url, $timeout)
     {
         $ch = curl_init();
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, self::URL_TIMEOUT);
+        curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
@@ -587,6 +676,7 @@ class SevimotorCronRunner
         curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
         curl_setopt($ch, CURLOPT_USERAGENT, 'SevimotorCrons/7.0 (+PrestaShop cron dispatcher)');
         curl_exec($ch);
+        $this->wakeDb();
         $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curl_error = curl_error($ch);
         // Agotado el tiempo con la petición ya enviada (no al conectar)
@@ -597,7 +687,7 @@ class SevimotorCronRunner
         }
 
         if ($may_be_running) {
-            $curl_error = sprintf('no ha respondido en %d segundos; puede seguir en marcha', self::URL_TIMEOUT);
+            $curl_error = sprintf('no ha respondido en %d segundos; puede seguir en marcha', $timeout);
         } elseif ($http_code === 504 || $http_code === 524) {
             // El proxy (nginx, Cloudflare) se cansó de esperar, pero el script sigue
             $may_be_running = true;
@@ -605,6 +695,22 @@ class SevimotorCronRunner
         }
 
         return array($http_code, $curl_error, $may_be_running);
+    }
+
+    /**
+     * MySQL puede cerrar la conexión mientras se espera a una URL lenta, y con
+     * PHP 8 PrestaShop ya no reconecta solo: se perdería el resultado y la URL
+     * se volvería a lanzar en cada latido.
+     */
+    protected function wakeDb()
+    {
+        try {
+            if (@Db::getInstance()->getValue('SELECT 1', false)) {
+                return;
+            }
+        } catch (Exception $e) {
+        }
+        Db::getInstance()->connect();
     }
 
     protected function logLine(array &$result, $line)
@@ -685,7 +791,7 @@ class SevimotorCronRunner
     /**
      * Un único correo por latido con todas las incidencias juntas.
      */
-    protected function sendAlertEmail(array $alerts)
+    protected function sendAlertEmail(array $alerts, array $recovered = array())
     {
         $to = trim((string) self::conf('SEVIMOTOR_CRON_EMAIL'));
         if ($to === '' || !Validate::isEmail($to)) {
@@ -698,7 +804,11 @@ class SevimotorCronRunner
             $domain = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'localhost';
         }
 
-        $subject = sprintf('[Sevimotor Crons] Incidencias en %s - %s', $domain, date('d/m/Y H:i'));
+        // Solo recuperaciones: el asunto no debe sonar a problema
+        $only_good = empty($alerts);
+        $subject = sprintf('[Sevimotor Crons] %s en %s - %s', $only_good ? 'Recuperado' : 'Incidencias', $domain, date('d/m/Y H:i'));
+        $intro = $only_good ? 'Vuelven a funcionar crons que fallaban en' : 'Se han detectado incidencias en los crons de';
+        $alerts = array_merge($alerts, $recovered);
         $source = self::sourceLabel($this->source);
         $error = '';
 
@@ -717,6 +827,7 @@ class SevimotorCronRunner
                 'sevimotorcrons_aviso',
                 $subject,
                 array(
+                    '{intro}' => $intro,
                     '{dominio}' => htmlspecialchars($domain, ENT_QUOTES, 'UTF-8'),
                     '{fecha}' => date('d/m/Y H:i:s'),
                     '{incidencias_html}' => '<ul>' . $items . '</ul>',
@@ -743,7 +854,7 @@ class SevimotorCronRunner
         }
 
         // Último recurso: el correo del servidor
-        $body = 'Se han detectado incidencias en los crons de ' . $domain . ' el ' . date('d/m/Y H:i:s') . ":\n\n";
+        $body = $intro . ' ' . $domain . ' el ' . date('d/m/Y H:i:s') . ":\n\n";
         $body .= '- ' . implode("\n- ", $alerts) . "\n\n";
         $body .= 'Lanzado por: ' . $source . "\n";
         $headers = 'From: no-reply@' . preg_replace('/^www\./i', '', $domain) . "\r\n";

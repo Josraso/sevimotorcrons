@@ -1,5 +1,11 @@
 # Cambios
 
+## 7.2.0 — 2027-01-01
+
+- Los avisos llegan cuando una URL empieza a fallar y cuando se recupera, no en cada ejecución fallida. Si el correo no sale, se vuelve a intentar en el siguiente fallo.
+- Cada URL tiene su tiempo máximo de espera, de 90 segundos a 30 minutos.
+- Botón para ejecutar al momento una URL desde la lista, con el resultado en pantalla y sin cambiar su programación.
+
 ## 7.1.0 — 2027-01-01
 
 **Arreglos**

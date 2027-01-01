@@ -25,6 +25,12 @@ class SevimotorCronScheduler
     const FREQ_WEEKLY = 'weekly';
     const FREQ_MONTHLY = 'monthly';
 
+    /** Segundos de espera que se pueden elegir para cada URL. */
+    public static function getTimeouts()
+    {
+        return array(90, 180, 300, 600, 900, 1800);
+    }
+
     public static function getFrequencies()
     {
         return array(
@@ -56,10 +62,14 @@ class SevimotorCronScheduler
             'time' => isset($row['time']) ? (string) $row['time'] : '03:00',
             'weekday' => isset($row['weekday']) ? (int) $row['weekday'] : 1,
             'monthday' => isset($row['monthday']) ? (int) $row['monthday'] : 1,
+            'timeout' => isset($row['timeout']) ? (int) $row['timeout'] : 90,
         );
 
         if (!in_array($out['freq'], self::getFrequencies(), true)) {
             $out['freq'] = self::FREQ_ALWAYS;
+        }
+        if (!in_array($out['timeout'], self::getTimeouts(), true)) {
+            $out['timeout'] = 90;
         }
         if ($out['interval'] < 1) {
             $out['interval'] = 1;

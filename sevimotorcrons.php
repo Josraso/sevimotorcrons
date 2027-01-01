@@ -16,7 +16,7 @@ class Sevimotorcrons extends Module
     {
         $this->name = 'sevimotorcrons';
         $this->tab = 'administration';
-        $this->version = '7.1.0';
+        $this->version = '7.2.0';
         $this->author = 'josra';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -112,6 +112,10 @@ class Sevimotorcrons extends Module
 
     public function getContent()
     {
+        if (Tools::getValue('sevimotor_run_now')) {
+            $this->ajaxRunNow();
+        }
+
         $updater = $this->getUpdater();
         $output = $updater->processRequest();
 
@@ -132,6 +136,7 @@ class Sevimotorcrons extends Module
             $raw_time = Tools::getValue('cron_time', array());
             $raw_weekday = Tools::getValue('cron_weekday', array());
             $raw_monthday = Tools::getValue('cron_monthday', array());
+            $raw_timeout = Tools::getValue('cron_timeout', array());
 
             $email = trim(Tools::getValue('SEVIMOTOR_CRON_EMAIL'));
             $retries = (int) Tools::getValue('SEVIMOTOR_CRON_RETRIES');
@@ -175,6 +180,7 @@ class Sevimotorcrons extends Module
                         'time' => isset($raw_time[$key]) ? $raw_time[$key] : '03:00',
                         'weekday' => isset($raw_weekday[$key]) ? (int) $raw_weekday[$key] : 1,
                         'monthday' => isset($raw_monthday[$key]) ? (int) $raw_monthday[$key] : 1,
+                        'timeout' => isset($raw_timeout[$key]) ? (int) $raw_timeout[$key] : 90,
                     ));
                     $posted_rows[] = $row;
                     // Validate::isUrl rechaza direcciones buenas (con [ ] o !) y admite otras sin http
@@ -258,6 +264,29 @@ class Sevimotorcrons extends Module
         }
 
         return $status_map;
+    }
+
+    /** Botón "Ejecutar ahora": lanza una URL guardada y responde en JSON */
+    private function ajaxRunNow()
+    {
+        // Sin esto, una URL lenta dejaría bloqueado el resto del back-office
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+
+        if (!$this->active) {
+            $result = array(false, $this->l('El módulo está desactivado.'));
+        } else {
+            SevimotorCronRunner::unifyShops();
+            $runner = new SevimotorCronRunner('web');
+            $result = $runner->runOne((string) Tools::getValue('sevimotor_key'));
+        }
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        header('Content-Type: application/json; charset=UTF-8');
+        die(json_encode(array('ok' => $result[0], 'text' => $result[1]), JSON_PARTIAL_OUTPUT_ON_ERROR));
     }
 
     /** Valor de un campo: lo recién enviado si no se pudo guardar; si no, lo guardado */
@@ -400,7 +429,7 @@ class Sevimotorcrons extends Module
         $html .= '<thead><tr>';
         $html .= '<th style="width:110px;">' . $this->l('Activa') . '</th>';
         $html .= '<th>' . $this->l('URL y programación') . '</th>';
-        $html .= '<th class="text-right" style="width:100px;">' . $this->l('Acciones') . '</th>';
+        $html .= '<th class="text-right" style="width:150px;">' . $this->l('Acciones') . '</th>';
         $html .= '</tr></thead><tbody id="sevimotor_urls_list">';
 
         if (empty($urls)) {
@@ -466,6 +495,14 @@ class Sevimotorcrons extends Module
         $html .= '<span class="sm-f sm-f-time" style="display:none;"> ' . $this->l('a las') . ' '
             . '<input type="time" name="cron_time[' . $key . ']" class="form-control" value="' . Tools::safeOutput($row['time']) . '" style="display:inline-block;width:110px;vertical-align:middle;" /></span>';
 
+        $html .= ' <span style="display:inline-block;" title="' . $this->l('Si la URL tarda más, se da por no terminada y se avisa. Mientras se espera, las demás URLs hacen cola.') . '"> ' . $this->l('esperar como máximo')
+            . ' <select name="cron_timeout[' . $key . ']" class="form-control" style="' . $inline . '">';
+        foreach (SevimotorCronScheduler::getTimeouts() as $seconds) {
+            $html .= '<option value="' . $seconds . '"' . ((int) $row['timeout'] === $seconds ? ' selected="selected"' : '') . '>'
+                . ($seconds < 120 ? sprintf($this->l('%d segundos'), $seconds) : sprintf($this->l('%d minutos'), $seconds / 60)) . '</option>';
+        }
+        $html .= '</select></span>';
+
         $html .= '</div>';
 
         return $html;
@@ -473,12 +510,20 @@ class Sevimotorcrons extends Module
 
     private function renderUrlRow($key, $row, $info)
     {
+        $row_key = isset($row['key']) ? $row['key'] : '';
         $row = SevimotorCronScheduler::normalize($row);
         $url = $row['url'];
 
         $test_link = '';
         if ($url !== '') {
             $test_link = '<a href="' . Tools::safeOutput($url) . '" target="_blank" rel="noopener" class="btn btn-default" title="' . $this->l('Abrir esta URL en una pestaña nueva') . '"><i class="icon-external-link"></i></a> ';
+        }
+
+        // Solo en filas guardadas: se ejecuta lo que hay en la base de datos
+        $run_button = '';
+        if ($row_key !== '' && $this->posted === null) {
+            $run_button = '<button type="button" class="btn btn-default sm-run-now" data-key="' . htmlspecialchars($row_key, ENT_QUOTES, 'UTF-8') . '" title="'
+                . $this->l('Ejecutar ahora, sin cambiar su programación') . '"><i class="icon-play"></i></button> ';
         }
 
         // Próxima ejecución, alineada al latido real en que se lanzará.
@@ -500,9 +545,10 @@ class Sevimotorcrons extends Module
                 <input type="text" name="cron_url[' . $key . ']" class="form-control sm-url-input" value="' . Tools::safeOutput($url) . '" placeholder="https://..." />
                 ' . $this->renderScheduleControls($key, $row) . '
                 <div style="margin-top:6px;">' . $this->statusLabel($info, !empty($row['enabled'])) . $next_html . '</div>
+                <div class="sm-run-result" style="margin-top:6px;"></div>
             </td>
             <td class="text-right">
-                ' . $test_link . '<button type="button" class="btn btn-default sevimotor-remove-row" title="' . $this->l('Quitar esta URL') . '"><i class="icon-trash"></i></button>
+                ' . $run_button . $test_link . '<button type="button" class="btn btn-default sevimotor-remove-row" title="' . $this->l('Quitar esta URL') . '"><i class="icon-trash"></i></button>
             </td>
         </tr>';
     }
@@ -553,7 +599,7 @@ class Sevimotorcrons extends Module
                         'type' => 'text',
                         'label' => $this->l('Email para avisos'),
                         'name' => 'SEVIMOTOR_CRON_EMAIL',
-                        'desc' => $this->l('Se envía un único correo por latido con todas las incidencias: URLs que fallan tras agotar los reintentos y, si lo activas abajo, latidos perdidos.'),
+                        'desc' => $this->l('Recibirás un correo cuando una URL empiece a fallar y otro cuando se recupere, no uno por cada fallo. Si lo activas abajo, también por los latidos perdidos.'),
                         'class' => 'fixed-width-xxl',
                         'placeholder' => 'tu@email.com',
                     ),
@@ -770,6 +816,11 @@ class Sevimotorcrons extends Module
         $confirm_text = addslashes($this->l('¿Quitar esta URL de la lista?'));
         $unit_minutes = addslashes($this->l('minutos'));
         $unit_hours = addslashes($this->l('horas'));
+        $js = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
+        $run_url = json_encode($this->getModuleUrl(), $js);
+        $run_wait = json_encode('Ejecutando…');
+        $run_unsaved = json_encode('Has cambiado esta URL: guarda antes de ejecutarla.');
+        $run_lost = json_encode('El servidor ha dejado de esperar, pero la URL puede seguir en marcha. Recarga la página dentro de un rato para ver el resultado.');
         $copied_text = addslashes($this->l('Copiado'));
 
         return '
@@ -843,6 +894,43 @@ class Sevimotorcrons extends Module
                         if (input) { input.focus(); }
                     });
                 }
+
+                /* ---------- "Ejecutar ahora" ---------- */
+                function runResult(box, css, text) {
+                    box.innerHTML = "";
+                    var label = document.createElement("span");
+                    label.className = css;
+                    label.textContent = text;
+                    box.appendChild(label);
+                }
+                document.querySelectorAll(".sm-run-now").forEach(function (btn) {
+                    btn.addEventListener("click", function () {
+                        var row = btn.closest("tr");
+                        var box = row.querySelector(".sm-run-result");
+                        var input = row.querySelector(".sm-url-input");
+                        if (input.value !== input.defaultValue) {
+                            runResult(box, "text-warning", ' . $run_unsaved . ');
+                            return;
+                        }
+                        btn.disabled = true;
+                        runResult(box, "text-muted", ' . $run_wait . ');
+                        var xhr = new XMLHttpRequest();
+                        xhr.open("POST", ' . $run_url . ');
+                        xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+                        xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+                        xhr.onloadend = function () {
+                            btn.disabled = false;
+                            var data = null;
+                            try { data = JSON.parse(xhr.responseText); } catch (err) {}
+                            if (data && data.text) {
+                                runResult(box, data.ok ? "text-success" : "text-danger", data.text);
+                            } else {
+                                runResult(box, "text-warning", ' . $run_lost . ' + " (HTTP " + xhr.status + ")");
+                            }
+                        };
+                        xhr.send("sevimotor_run_now=1&sevimotor_key=" + encodeURIComponent(btn.getAttribute("data-key")));
+                    });
+                });
 
                 /* ---------- Pestañas de instrucciones ---------- */
                 document.querySelectorAll(".sm-tabs a[data-sm-tab]").forEach(function (link) {
